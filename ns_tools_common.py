@@ -20,7 +20,7 @@ Each tool entry describes:
 
 Based on the "SSL Inspection - Development Tools / CLI Tools" Confluence article.
 """
-import functools, json, os, platform, shutil, ssl, subprocess, sys, tempfile
+import functools, json, os, platform, re, shutil, ssl, subprocess, sys, tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0] else __file__))
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "ns_tools_config.json")
@@ -185,13 +185,19 @@ def find_exe(name):
     return shutil.which(name)
 
 
+TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
 def run(cmd, timeout=120, **options):
     """Run a command whose first item is a tool name. Raises OSError when the tool is missing."""
     exe = find_exe(cmd[0])
     if not exe:
         raise FileNotFoundError("%s not found" % cmd[0])
-    return subprocess.run([exe] + list(cmd[1:]), capture_output=True, text=True, errors="replace",
-                          stdin=subprocess.DEVNULL, timeout=timeout, **options)
+    r = subprocess.run([exe] + list(cmd[1:]), capture_output=True, text=True, errors="replace",
+                       stdin=subprocess.DEVNULL, timeout=timeout, **options)
+    # some tools send colors and cursor movements even when their output is captured, for example under CI
+    r.stdout, r.stderr = TERMINAL_CODES.sub("", r.stdout), TERMINAL_CODES.sub("", r.stderr)
+    return r
 
 
 # ------------------------------------------------------------ bundle utils
