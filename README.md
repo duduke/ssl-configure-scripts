@@ -9,6 +9,7 @@ through SSL inspection (MITM), and configure them to trust the Netskope certific
 | `ns_configure_tools.py` | Interactive. Gets the bundle, detects tools, configures the ones you pick, saves `ns_tools_config.json`. |
 | `ns_deploy_tools.py` | Unattended, for MDM. No prompts, no scanning, no downloading. Replays the saved config. |
 | `ns_tools_common.py` | Shared tool definitions and helpers. Must sit next to both scripts. |
+| `ns_tools_manage.py` | The `--verify` and `--uninstall` commands of both scripts. |
 | `tests/` | Automated tests. See [Tests](#tests). |
 
 Configures developer tools (git, npm, pip, AWS CLI, gcloud, Java, ...) to trust the Netskope SSL-inspection
@@ -66,6 +67,38 @@ MDM agents run as root or SYSTEM, but most tools keep their settings in a person
   curl have no such variable, so their files go into the logged-in user's profile (or `--user NAME`).
 * **Any other account:** the script configures the account that runs it.
 
+## 3. Check that it works
+    python ns_configure_tools.py --verify         # the tools you configured; add --all for every installed tool
+    python ns_deploy_tools.py --verify            # the same for MDM; the results are in ns_tools.log
+
+Runs one harmless, read-only command per tool, as a new terminal would, and reports whether the tool trusts the
+certificate it is shown. Yarn 1 and pip download one tiny package to a temporary folder, because their read-only
+commands hide the reason for a failure. npm, pnpm, Yarn, pip, Composer and Go use the registry you have set.
+
+* `OK`: the tool connected. `FAIL`: it refuses the certificate. `UNKNOWN`: it got no answer for another reason, such as
+  no network or a blocked site.
+* The script first checks that `https://example.com` really is inspected. If it isn't, it warns you, because every tool
+  connects then, whatever its settings.
+* Exit codes: `0` all OK, `1` a tool refuses the certificate, `3` some tools could not be checked.
+* Not checked: WinGet, Livepatch, OCI CLI, GitLab CLI, Fastlane, Amplify, Heroku, Salesforce CLI and Shopify CLI.
+
+## 4. Undo
+    python ns_configure_tools.py --uninstall --dry-run    # list the changes
+    python ns_configure_tools.py --uninstall              # undo them (add --all to skip the question)
+    python ns_deploy_tools.py --uninstall                 # the same for MDM
+
+Puts back the value each setting had before the script first changed it, and removes settings that had none. Settings
+you changed afterwards are left alone. The earlier values are kept in `~/.netskope-dev-tools.json`, or next to the
+installed bundle for the machine-wide variables that Windows' SYSTEM account sets.
+
+* The bundle stays, because other accounts may use it. The script prints its path so you can delete it.
+* Settings made by a version without `--uninstall` are removed too, but their earlier values were not saved.
+  Two exceptions stay: the `.curlrc` options on Windows and WinGet's certificate pinning setting.
+* Ubuntu Livepatch keeps its setting.
+* As root, the script undoes the settings of one user, chosen as for a deployment. Run it once per user.
+
+For `--verify` and `--uninstall` through MDM, also ship `ns_tools_manage.py`.
+
 ## Tool-specific behaviour (verified against current vendor docs, Nov 2026)
 * **Yarn** is version-aware. Classic (1.x) gets `cafile`, Berry (2+) gets `httpsCaFilePath` in the home folder's `.yarnrc.yml`. Berry also needs
   `NODE_EXTRA_CA_CERTS`, which the NodeJS entry sets.
@@ -110,8 +143,9 @@ MDM agents run as root or SYSTEM, but most tools keep their settings in a person
     python -m unittest tests.test_tools     # every supported tool installed on this machine
 
 `test_tools` starts a local HTTPS server whose certificate chain only a throwaway test CA vouches for, as an inspecting
-proxy would present. Each tool must first refuse it, then get through once the script has configured the tool. This runs
-in temporary home folders. Tools that are not installed are skipped.
+proxy would present. Each tool must first refuse it, then get through once the script has configured the tool, and refuse
+it again after `--uninstall`. The `--verify` command of each tool is checked along the way. This runs in temporary home
+folders. Tools that are not installed are skipped.
 
 `tests.test_system` changes the machine itself (accounts, OS certificate store, Windows registry), so it runs only with
 `NS_TEST_SYSTEM=1` and root or administrator rights. Use a throwaway machine. On Windows, `test_tools` needs that

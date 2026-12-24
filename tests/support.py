@@ -3,7 +3,7 @@ import http.server, os, re, shutil, socket, socketserver, ssl, subprocess, sys, 
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-SCRIPTS = ("ns_tools_common.py", "ns_configure_tools.py", "ns_deploy_tools.py")
+SCRIPTS = ("ns_tools_common.py", "ns_configure_tools.py", "ns_deploy_tools.py", "ns_tools_manage.py")
 WINDOWS = os.name == "nt"
 MACOS = sys.platform == "darwin"
 # Tests that change the machine itself (OS store, Windows registry, other accounts) run only when this is set.
@@ -19,7 +19,7 @@ def clean_env(home, **extra):
     real = os.path.expanduser("~")
     env.setdefault("RUSTUP_HOME", os.path.join(real, ".rustup"))
     env.update(HOME=home, USERPROFILE=home, APPDATA=os.path.join(home, "AppData", "Roaming"),
-               LOCALAPPDATA=os.path.join(home, "AppData", "Local"), NO_PROXY="*", PYTHONDONTWRITEBYTECODE="1")
+               LOCALAPPDATA=os.path.join(home, "AppData", "Local"), NO_PROXY="*", NS_BUNDLE_DIR=os.path.join(home, "store"), PYTHONDONTWRITEBYTECODE="1")
     os.makedirs(env["APPDATA"], exist_ok=True)
     os.makedirs(env["LOCALAPPDATA"], exist_ok=True)
     env.update(extra)

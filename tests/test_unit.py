@@ -2,9 +2,10 @@
 import contextlib, io, json, os, ssl, stat, subprocess, sys, unittest
 from unittest import mock
 
-from tests.support import (InspectedServer, Pki, WINDOWS, clean_env, copy_scripts, read, temp_dir, write)
+from tests.support import (SCRIPTS, InspectedServer, Pki, WINDOWS, clean_env, copy_scripts, read, temp_dir, write)
 import ns_configure_tools as n
 import ns_tools_common as c
+import ns_tools_manage as m
 
 
 class Base(unittest.TestCase):
@@ -207,7 +208,7 @@ class Versions(Base):
         for version, args in (("1.22.22", "config set cafile /b.pem"), ("4.9.0", "config set --home httpsCaFilePath /b.pem")):
             with self.subTest(version):
                 self.stub("yarn", 'if [ "$1" = --version ]; then echo %s; fi' % version)
-                self.assertTrue(c.yarn_configure("/b.pem")[0])
+                self.assertTrue(c.yarn_configure(self.tool("Yarn"), "/b.pem")[0])
                 self.assertEqual(self.calls()[-1], "yarn " + args)
 
 
@@ -290,6 +291,108 @@ class JavaRotation(Base):
             self.assertTrue(c.same_cert(self.stored("netskope-intermediate"), read(pki.intermediate)))
 
 
+class Uninstall(Base):
+    BUNDLE = "/opt/netskope/" + c.BUNDLE_NAME
+
+    def setUp(self):
+        super().setUp()
+        for name in ("_undo_linux_store", "_undo_java", "_undo_winget"):      # never touch the machine running the tests
+            patcher = mock.patch.object(m, name, return_value=[])
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def undo(self, **options):
+        return m.uninstall(**options)
+
+    @unittest.skipIf(WINDOWS, "shell profiles are macOS/Linux only")
+    def test_profile_comes_back_byte_for_byte(self):
+        path = os.path.join(self.home, ".zshrc" if c.OS == "mac" else ".bashrc")
+        for text in (None, "", "alias ll='ls -l'\n", "no newline at the end", "a\n\n\n"):
+            with self.subTest(text):
+                if text is not None:
+                    write(path, text)
+                for var in ("GIT_SSL_CAINFO", "AWS_CA_BUNDLE", "GIT_SSL_CAINFO"):
+                    c.set_env(var, self.BUNDLE)
+                rows = self.undo(dry_run=True)
+                self.assertEqual([r[1] for r in rows], ["would undo"])
+                self.assertIn("GIT_SSL_CAINFO", read(path))
+                self.assertEqual([r[1] for r in self.undo()], ["undone"])
+                if text:
+                    self.assertEqual(read(path), text)
+                else:
+                    self.assertFalse(os.path.exists(path))
+
+    @unittest.skipIf(WINDOWS, "shell profiles are macOS/Linux only")
+    def test_damaged_profile_block_is_left_alone(self):
+        path = os.path.join(self.home, ".zshrc" if c.OS == "mac" else ".bashrc")
+        text = c.PROFILE_MARKERS[0] + "\nexport A=1\nalias mine=x\n"
+        write(path, text)
+        self.assertEqual([r[1] for r in self.undo()], ["fail"])
+        self.assertEqual(read(path), text)
+
+    def test_hgrc(self):
+        for text in (None, "[ui]\nusername = me\n", "[web]\ncacerts = /company.pem\n", "[web]\nport = 80\n\n[ui]\nusername = me\n"):
+            with self.subTest(text):
+                path = c.hgrc_path()
+                if text:
+                    write(path, text)
+                for _ in range(2):
+                    c.hgrc_configure(self.BUNDLE)
+                self.assertEqual([r[1] for r in self.undo()], ["undone"])
+                if text:
+                    self.assertEqual(read(path), text)
+                    os.unlink(path)
+                else:
+                    self.assertFalse(os.path.exists(path))
+
+    def test_values_changed_later_are_kept(self):
+        c.hgrc_configure(self.BUNDLE)
+        write(c.hgrc_path(), "[web]\ncacerts = /chosen/later.pem\n")
+        self.assertEqual(self.undo(), [])
+        self.assertIn("/chosen/later.pem", read(c.hgrc_path()))
+
+    def test_curlrc(self):
+        path = os.path.join(self.home, ".curlrc")
+        for text in (None, "--silent\n", "--ca-native\n--silent\n"):
+            with self.subTest(text):
+                if text:
+                    write(path, text)
+                c.write_curlrc()
+                c.write_curlrc()
+                self.assertEqual([r[1] for r in self.undo()], ["undone"])
+                self.assertEqual(read(path) if text else os.path.exists(path), text or False)
+
+
+class Verify(Base):
+    def test_judge(self):
+        cases = [(0, "all good", "ok"), (0, "error unable to get local issuer certificate", "fail"),
+                 (1, "curl: (60) SSL certificate problem: self-signed certificate in certificate chain", "fail"),
+                 (1, "tls: failed to verify certificate: x509: certificate signed by unknown authority", "fail"),
+                 (1, "getaddrinfo ENOTFOUND example.com", "unknown"), (1, "ProxyError: Tunnel failed: 403 Forbidden", "unknown"),
+                 (1, "HTTP 403 Forbidden", "ok"), (1, "something else", "unknown"), (1, "", "unknown")]
+        for code, output, expected in cases:
+            with self.subTest(output):
+                self.assertEqual(m.judge(code, output, r"HTTP 403")[0], expected)
+
+    def test_every_check_belongs_to_an_entry(self):
+        for check in m.CHECKS:
+            self.assertTrue(any(t["name"].startswith(check["entry"]) for t in c.TOOLS), check["entry"])
+
+    def test_recognises_an_inspected_connection(self):
+        server = InspectedServer(self.pki)
+        self.addCleanup(server.close)
+        self.assertTrue(m.is_inspected(self.pki.bundle, server.url))
+        self.assertFalse(m.is_inspected(self.rotated.bundle, server.url))
+        server.close()
+        self.assertIsNone(m.is_inspected(self.pki.bundle, server.url))
+
+    def test_exit_codes(self):
+        for statuses, code in ((["ok"], 0), (["ok", "fail", "unknown"], 1), (["ok", "unknown"], 3), ([], 3)):
+            with mock.patch.object(m, "verify", return_value=[("x", s, "") for s in statuses]), \
+                    mock.patch.object(m, "is_inspected", return_value=True):
+                self.assertEqual(self.quiet(m.report_verify, self.pki.bundle), code)
+
+
 class Scripts(Base):
     """The two scripts, run as a person or an MDM agent would."""
 
@@ -316,7 +419,7 @@ class Scripts(Base):
         self.assertEqual(code, 0, out)
         self.assertIn("Bundle OK: 5 certificates", out)
         self.assertEqual(sorted(set(os.listdir(self.folder)) - {"__pycache__"}),
-                         sorted(["ns_configure_tools.py", "ns_deploy_tools.py", "ns_tools.log", "ns_tools_common.py"]))
+                         sorted(["ns_tools.log"] + list(SCRIPTS)))
         self.assertEqual(sorted(os.listdir(self.home)), before)
 
     def test_wrong_certificate_file_stops_with_an_explanation(self):

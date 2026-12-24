@@ -261,7 +261,13 @@ def main():
                                      "(the token is read from NETSKOPE_API_TOKEN or asked, hidden, never saved)")
     ap.add_argument("--all", action="store_true", help="configure every detected tool without asking per tool")
     ap.add_argument("--dry-run", action="store_true", help="show what would be done, change nothing")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--uninstall", action="store_true", help="undo the settings and restore the earlier ones "
+                                                              "(with --dry-run: only list them)")
+    mode.add_argument("--verify", action="store_true", help="check that each configured tool trusts the certificate")
     args = ap.parse_args()
+    if args.uninstall or args.verify:
+        sys.exit(manage(args))
     if not args.dry_run:
         return configure(args)
     global BUILD_PATH
@@ -270,14 +276,37 @@ def main():
         configure(args)
 
 
-def configure(args):
-    cfg = {}
-    if os.path.exists(c.CONFIG_FILE):
-        try:
-            cfg = json.load(open(c.CONFIG_FILE, encoding="utf-8"))
-        except Exception:
-            cfg = {}
+def sudo_user():
+    """Under sudo, per-user settings belong to the person who typed sudo, not to root."""
+    user = os.environ.get("SUDO_USER") if c.is_root() else None
+    return user if user != "root" else None
 
+
+def saved_config():
+    try:
+        with open(c.CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def manage(args):
+    """--uninstall and --verify. Returns an exit code."""
+    import ns_tools_manage as m
+    if args.uninstall:
+        if args.dry_run:
+            return m.report_uninstall(sudo_user(), dry_run=True)
+        if not args.all and not yes("Undo the settings this script made? (--uninstall --dry-run lists them)", False):
+            return 0
+        return m.report_uninstall(sudo_user())
+    installed = os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)
+    bundle = args.bundle or (installed if os.path.exists(installed) else c.BUNDLE_LOCAL)
+    return m.report_verify(bundle, None if args.all else saved_config().get("selected"), sudo_user())
+
+
+def configure(args):
+    cfg = saved_config()
     c.log("== Netskope dev-tools SSL configurator (%s) ==" % c.OS)
     src, tenant = obtain_bundle(args, cfg)
     if not os.path.exists(src):
@@ -309,12 +338,11 @@ def configure(args):
     installed = src if args.dry_run else c.install_bundle(src)
     print("\nBundle location used for configuration: %s" % installed)
 
-    # under sudo, per-user settings belong to the person who typed sudo, not to root
-    user = os.environ.get("SUDO_USER") if c.is_root() else None
+    user = sudo_user()
     if args.dry_run:
         applied = [(t["name"], "dry-run", t["method"]) for t in selected]
     else:
-        applied = c.apply_tools(selected, installed, user if user != "root" else None)
+        applied = c.apply_tools(selected, installed, user)
     needs_root = {t["name"] for t in selected if t.get("needs_root")}
     results = []
     for name, st, d in applied:
