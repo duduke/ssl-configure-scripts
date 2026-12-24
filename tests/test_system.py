@@ -118,6 +118,17 @@ class WindowsMachine(SystemTest):
             with self.subTest(cmd[0]):
                 self.assertTrue(self.reaches_server(cmd, **env), self.output)
 
+    def test_winget(self):
+        if not c.find_exe("winget"):
+            self.skipTest("winget is not installed")
+        tool = next(t for t in c.TOOLS if t["method"] == "winget")
+        self.assertEqual(c.apply_tool(tool, self.pki.bundle)[0], "ok")
+        info = subprocess.run(["winget", "--info"], stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace").stdout
+        policy = subprocess.run(["reg", "query", r"HKLM\Software\Policies\Microsoft\Windows\AppInstaller"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+        self.assertTrue(re.search(r"BypassCertificatePinningForMicrosoftStore\s+Enabled", info)
+                        or "EnableBypassCertificatePinningForMicrosoftStore" in policy, info + policy)
+
     def test_deploy_as_system(self):
         names = ["Git", entry("npm"), entry("Yarn"), entry("Conda"), entry("gcloud"), entry("Composer"), entry("Mercurial")]
         expected = ["GIT_SSL_CAINFO", "npm_config_cafile", "YARN_HTTPS_CA_FILE_PATH", "CONDA_SSL_VERIFY",
@@ -132,7 +143,7 @@ class WindowsMachine(SystemTest):
         for var in expected:
             self.addCleanup(subprocess.run, ["reg", "delete", key, "/v", var, "/f"], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
-        job = write(os.path.join(folder, "job.cmd"), '@"%s" "%s" --user %s\n@echo %%errorlevel%%>"%s"\n' % (
+        job = write(os.path.join(folder, "job.cmd"), '@"%s" "%s" --user %s\n@>"%s" echo %%errorlevel%%\n' % (
             sys.executable, os.path.join(folder, "ns_deploy_tools.py"), os.environ["USERNAME"], os.path.join(folder, "exit.txt")))
         subprocess.run(["schtasks", "/create", "/tn", "nstest", "/tr", job, "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
