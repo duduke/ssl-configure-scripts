@@ -92,7 +92,7 @@ jobs:
           choco install -y --no-progress sliksvn
           echo "C:\\Program Files\\SlikSvn\\bin" >> "$GITHUB_PATH"
           curl -fsSL -o "$RUNNER_TEMP/gcloud.zip" https://storage.googleapis.com/cloud-sdk-release/google-cloud-cli-windows-x86_64.zip
-          7z x -y -bso0 -o"$RUNNER_TEMP" "$RUNNER_TEMP/gcloud.zip"
+          python -m zipfile -e "$RUNNER_TEMP/gcloud.zip" "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/google-cloud-sdk/bin" >> "$GITHUB_PATH"
       - name: Real tools against an inspected connection
         run: python -m unittest -v tests.test_tools
