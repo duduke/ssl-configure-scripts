@@ -119,5 +119,5 @@ variable too. GitHub Actions runs everything on Linux, macOS and Windows for eac
 
 ## Status
 The certificate download API was tested only against a local mock server. It has **not** been run against a real tenant.
-Not covered by tests: a real MDM agent, WinGet and Ubuntu Livepatch (stub commands only), and Fastlane, Amplify,
-Salesforce CLI and Shopify CLI. Test before wide deployment.
+Not covered by tests: a real MDM agent, Ubuntu Livepatch (stub command only), GitLab CLI, Fastlane, Amplify, Salesforce
+CLI and Shopify CLI. Test before wide deployment.
