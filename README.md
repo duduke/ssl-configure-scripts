@@ -9,6 +9,7 @@ through SSL inspection (MITM), and configure them to trust the Netskope certific
 | `ns_configure_tools.py` | Interactive. Gets the bundle, detects tools, configures the ones you pick, saves `ns_tools_config.json`. |
 | `ns_deploy_tools.py` | Unattended, for MDM. No prompts, no scanning, no downloading. Replays the saved config. |
 | `ns_tools_common.py` | Shared tool definitions and helpers. Must sit next to both scripts. |
+| `tests/` | Automated tests. See [Tests](#tests). |
 
 Configures developer tools (git, npm, pip, AWS CLI, gcloud, Java, ...) to trust the Netskope SSL-inspection
 certificate bundle. Standard library only, Python 3.8+. Windows, macOS, Linux.
@@ -31,7 +32,7 @@ Config (`ns_tools_config.json`) and log (`ns_tools.log`) are written next to the
      **Intermediate**, and point the script at them (or at a ready bundle).
 3. Pick the tools to configure. Your selection is saved to `ns_tools_config.json`.
 
-Options: `--bundle PATH`, `--tenant HOST`, `--all` (no per-tool questions), `--dry-run` (change nothing).
+Options: `--bundle PATH`, `--tenant HOST`, `--all` (no per-tool questions), `--dry-run` (change nothing, only log).
 
 ### API download
     set NETSKOPE_API_TOKEN=<token>           (Windows)      export NETSKOPE_API_TOKEN=<token>   (macOS/Linux)
@@ -55,10 +56,18 @@ and `netskope-cert-bundle.pem`, then run:
     python ns_deploy_tools.py                     # bundle next to the script
     python ns_deploy_tools.py --bundle <path>     # or pass the bundle path
 
-Exit codes: `0` all applied, `1` some tools failed, `2` bundle or config problem.
+Exit codes: `0` all applied, `1` some tools failed, `2` bundle or config problem, or no user to configure.
+
+MDM agents run as root or SYSTEM, but most tools keep their settings in a person's account:
+* **macOS/Linux as root:** the Java keystore, Linux OS store and Livepatch steps run as root. Everything else runs as
+  the logged-in user, with that user's `PATH`. Use `--user NAME` to choose the account. If nobody is logged in, the
+  script changes nothing and exits `2`. Use `--user root` to configure root itself.
+* **Windows as SYSTEM:** settings become machine-wide environment variables, which apply to every user. Mercurial and
+  curl have no such variable, so their files go into the logged-in user's profile (or `--user NAME`).
+* **Any other account:** the script configures the account that runs it.
 
 ## Tool-specific behaviour (verified against current vendor docs, Nov 2026)
-* **Yarn** is version-aware. Classic (1.x) gets `cafile`, Berry (2+) gets `httpsCaFilePath`. Berry also needs
+* **Yarn** is version-aware. Classic (1.x) gets `cafile`, Berry (2+) gets `httpsCaFilePath` in the home folder's `.yarnrc.yml`. Berry also needs
   `NODE_EXTRA_CA_CERTS`, which the NodeJS entry sets.
 * **Mercurial** does not use the OS certificate store on any platform. The script writes `[web] cacerts = <bundle>`
   to `~/.hgrc` (Windows: `%USERPROFILE%\mercurial.ini`). Existing settings are preserved and re-runs do not duplicate the line.
@@ -72,7 +81,13 @@ Exit codes: `0` all applied, `1` some tools failed, `2` bundle or config problem
   and tools that bundle their own Node or set their own CA list may ignore it.
 * **Volta** is treated as covered by `NODE_EXTRA_CA_CERTS`. Its OS-store support is unreliable (open Volta issue).
 * **Java keytool** imports only the Netskope Intermediate and Root, as two separate aliases, never the whole bundle.
-* **Git** uses `GIT_SSL_CAINFO` (a file), not `GIT_SSL_CAPATH` (a directory).
+  After a tenant CA rotation, re-run the script: it replaces the old certificates.
+* **Linux OS store** also gets only those two certificates, as one file each.
+* **Git** uses `GIT_SSL_CAINFO` (a file), not `GIT_SSL_CAPATH` (a directory). Git for Windows ignores it when set to the
+  `schannel` backend, and reads the Windows store instead, where the Netskope client installs its certificate.
+* **Go** programs read only the OS store on Windows and macOS, whatever `SSL_CERT_FILE` says.
+* **Cargo on Windows** also gets `CARGO_HTTP_CHECK_REVOKE=false`. Its revocation check fails on inspection certificates
+  that carry no revocation address, even when they are trusted.
 * **Python 3.13+**: an older tenant CA without an Authority Key Identifier fails strict verification even with the
   bundle set. Use a newer tenant CA or bypass the affected domains.
 * **Informational only (no automatic change):** NuGet on Linux/Mac (unconfirmed, OS store is the practical fix),
@@ -90,8 +105,19 @@ Exit codes: `0` all applied, `1` some tools failed, `2` bundle or config problem
 * `NS_BUNDLE_DIR` overrides where the bundle is installed (useful for testing).
 * Use a token limited to read access on the certificate endpoint, and rotate it if it was ever exposed (chat, ticket, script).
 
+## Tests
+    python -m unittest tests.test_unit      # the scripts themselves; needs Python and openssl
+    python -m unittest tests.test_tools     # every supported tool installed on this machine
+
+`test_tools` starts a local HTTPS server whose certificate chain only a throwaway test CA vouches for, as an inspecting
+proxy would present. Each tool must first refuse it, then get through once the script has configured the tool. This runs
+in temporary home folders. Tools that are not installed are skipped.
+
+`tests.test_system` changes the machine itself (accounts, OS certificate store, Windows registry), so it runs only with
+`NS_TEST_SYSTEM=1` and root or administrator rights. Use a throwaway machine. On Windows, `test_tools` needs that
+variable too. GitHub Actions runs everything on Linux, macOS and Windows for each pull request, and weekly.
+
 ## Status
-Developed and tested on Linux, including the Yarn (Classic and Berry), Mercurial and Conda paths
-using stub executables. The API download was tested only against a local mock server (success, header fallback,
-401/403, HTTP 500, bad JSON, empty list, no PEM, untrusted TLS). It has **not** been run against a real tenant. The Windows and macOS code paths follow the documented behaviour but
-have not yet been run on those systems. Test before wide deployment.
+The certificate download API was tested only against a local mock server. It has **not** been run against a real tenant.
+Not covered by tests: a real MDM agent, Ubuntu Livepatch (stub command only), GitLab CLI, Fastlane, Amplify, Salesforce
+CLI and Shopify CLI. Test before wide deployment.

@@ -1,0 +1,104 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"      # weekly, to notice when a new tool version changes its settings
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.14"]
+        include:
+          - {os: ubuntu-22.04, python: "3.8"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest -v tests.test_unit
+
+  tools:
+    name: tools (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            require: openssl,ruby,go,svn,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,gcloud,hg,keytool,java,mvn,gradle,oci,heroku
+          - os: macos-latest
+            require: openssl,ruby,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,hg,keytool,java,mvn,gradle,oci,heroku
+          - os: windows-latest
+            require: openssl,ruby,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,hg,keytool,java,mvn,gradle,oci,heroku,gcloud,svn
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      NS_TEST_SYSTEM: "1"
+      NS_TEST_REQUIRE: ${{ matrix.require }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install the tools the runner image lacks
+        run: |
+          pip install requests mercurial oci-cli
+          npm install --global pnpm
+          # on RUNNER_TEMP, because the global folder of Windows runners is on a much slower disk
+          npm install --prefix "$RUNNER_TEMP/heroku" heroku
+          echo "$RUNNER_TEMP/heroku/node_modules/.bin" >> "$GITHUB_PATH"
+          npm install --prefix "$RUNNER_TEMP/yarn1" yarn@1
+          npm install --prefix "$RUNNER_TEMP/yarn-berry" @yarnpkg/cli-dist
+          echo "NS_TEST_YARN1=$RUNNER_TEMP/yarn1/node_modules/.bin" >> "$GITHUB_ENV"
+          echo "NS_TEST_YARN_BERRY=$RUNNER_TEMP/yarn-berry/node_modules/.bin" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "$CONDA/condabin" >> "$GITHUB_PATH"
+          else
+            curl -fsSL -o "$RUNNER_TEMP/miniforge.sh" "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh"
+            bash "$RUNNER_TEMP/miniforge.sh" -b -p "$RUNNER_TEMP/miniforge"
+            echo "$RUNNER_TEMP/miniforge/condabin" >> "$GITHUB_PATH"
+          fi
+      - name: Install the Linux-only extras
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q subversion
+      - name: Install the macOS-only extras
+        if: runner.os == 'macOS'
+        run: brew install composer maven gradle
+      - name: Install the Windows-only extras
+        if: runner.os == 'Windows'
+        run: |
+          choco install -y --no-progress sliksvn
+          echo "C:\\Program Files\\SlikSvn\\bin" >> "$GITHUB_PATH"
+          curl -fsSL -o "$RUNNER_TEMP/gcloud.zip" https://storage.googleapis.com/cloud-sdk-release/google-cloud-cli-windows-x86_64.zip
+          python -m zipfile -e "$RUNNER_TEMP/gcloud.zip" "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/google-cloud-sdk/bin" >> "$GITHUB_PATH"
+      - name: Real tools against an inspected connection
+        run: python -m unittest -v tests.test_tools
+      - name: Machine-wide changes (macOS, Linux)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: sudo --preserve-env=NS_TEST_SYSTEM env "PATH=$PATH" "$(which python)" -m unittest -v tests.test_system tests.test_unit.Scripts
+      - name: Machine-wide changes (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: python -m unittest -v tests.test_system

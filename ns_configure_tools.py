@@ -14,12 +14,13 @@ What it does
 
 Portable: config and log files live next to this script. Standard library only (Python 3.8+).
 """
-import argparse, getpass, json, os, re, shutil, ssl, subprocess, sys, urllib.error, urllib.request
+import argparse, getpass, json, os, re, shutil, ssl, subprocess, sys, tempfile, urllib.error, urllib.request
 
 import ns_tools_common as c
 
 CURL_CA_URL = "https://curl.se/ca/cacert.pem"
 PUBLIC_CA_MIN_BYTES = 50000          # the real cacert.pem is ~200+ KB; less means an error page, not the bundle
+BUILD_PATH = c.BUNDLE_LOCAL          # --dry-run points this at a temporary folder
 CERT_API_PATH = "/api/v2/services/certs/subordinates?purpose=tenant_ca"
 PEM_RE = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----")
 TENANT_RE = re.compile(r"[A-Za-z0-9.-]+(:\d{1,5})?")
@@ -42,35 +43,49 @@ def yes(prompt, default=True):
 
 
 def read_pem(path):
-    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        t = f.read().strip()
-    return t + "\n"
+    """The certificates in a PEM or DER file, as PEM text. Raises ValueError when there are none."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    blocks = PEM_RE.findall(raw.decode("utf-8", errors="ignore").replace("\r\n", "\n"))
+    try:
+        if not blocks:
+            blocks = [ssl.DER_cert_to_PEM_cert(raw)]
+        for block in blocks:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=block.strip())
+    except (ssl.SSLError, ValueError):
+        raise ValueError("%s is not a certificate file" % path)
+    return "".join(block.strip() + "\n" for block in blocks)
 
 
-def download(url, headers=None):
+def download(url, headers=None, extra_ca=None):
+    """extra_ca: PEM text to trust besides the usual CAs."""
+    ctx = ssl.create_default_context()
+    if extra_ca:
+        ctx.load_verify_locations(cadata=extra_ca)
     req = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=30, context=ssl.create_default_context()) as r:
+    with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
         return r.read().decode("utf-8", errors="ignore")
 
 
 def write_bundle(netskope_pems, public_path):
-    """Order matters: Intermediate, then Root (the caller passes them in that order), then public CAs."""
+    """Order matters: Intermediate, then Root (the caller passes them in that order), then public CAs.
+    The public CA download may itself be inspected, so it also trusts the Netskope certificates."""
     parts = list(netskope_pems)
     if public_path and os.path.exists(public_path):
         parts.append(read_pem(public_path))
     else:
         try:
             c.log("Downloading public CA bundle from %s" % CURL_CA_URL)
-            body = download(CURL_CA_URL)
+            body = download(CURL_CA_URL, extra_ca="".join(netskope_pems))
             if len(body) < PUBLIC_CA_MIN_BYTES:
                 raise ValueError("the download looks truncated (%d bytes)" % len(body))
             parts.append(body.strip() + "\n")
         except Exception as e:
             c.log("WARNING: could not download public CA bundle (%s). Bundle will contain only the Netskope certs; "
                   "bypassed sites will fail until you add cacert.pem." % e)
-    with open(c.BUNDLE_LOCAL, "w", encoding="utf-8", newline="\n") as f:
+    with open(BUILD_PATH, "w", encoding="utf-8", newline="\n") as f:
         f.write("".join(parts))
-    return c.BUNDLE_LOCAL
+    return BUILD_PATH
 
 
 def build_bundle(root_path, inter_path, public_path):
@@ -233,7 +248,10 @@ def obtain_bundle(args, cfg):
     inter = ask("Path to the Intermediate certificate (.pem)")
     if not root or not inter or not os.path.exists(root) or not os.path.exists(inter):
         sys.exit("Root and Intermediate files are required.")
-    return build_bundle(root, inter, ask("Path to cacert.pem (Enter to download from curl.se)")), None
+    try:
+        return build_bundle(root, inter, ask("Path to cacert.pem (Enter to download from curl.se)")), None
+    except ValueError as e:
+        sys.exit("ERROR: %s" % e)
 
 
 def main():
@@ -244,7 +262,15 @@ def main():
     ap.add_argument("--all", action="store_true", help="configure every detected tool without asking per tool")
     ap.add_argument("--dry-run", action="store_true", help="show what would be done, change nothing")
     args = ap.parse_args()
+    if not args.dry_run:
+        return configure(args)
+    global BUILD_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        BUILD_PATH = os.path.join(tmp, c.BUNDLE_NAME)
+        configure(args)
 
+
+def configure(args):
     cfg = {}
     if os.path.exists(c.CONFIG_FILE):
         try:
@@ -283,15 +309,18 @@ def main():
     installed = src if args.dry_run else c.install_bundle(src)
     print("\nBundle location used for configuration: %s" % installed)
 
+    # under sudo, per-user settings belong to the person who typed sudo, not to root
+    user = os.environ.get("SUDO_USER") if c.is_root() else None
+    if args.dry_run:
+        applied = [(t["name"], "dry-run", t["method"]) for t in selected]
+    else:
+        applied = c.apply_tools(selected, installed, user if user != "root" else None)
+    needs_root = {t["name"] for t in selected if t.get("needs_root")}
     results = []
-    for t in selected:
-        if args.dry_run:
-            st, d = "dry-run", t["method"]
-        else:
-            st, d = c.apply_tool(t, installed)
-        c.log("[%s] %s - %s" % (st.upper(), t["name"], d))
-        results.append(dict(name=t["name"], status=st))
-        if t.get("needs_root") and st == "fail":
+    for name, st, d in applied:
+        c.log("[%s] %s - %s" % (st.upper(), name, d))
+        results.append(dict(name=name, status=st))
+        if name in needs_root and st == "fail":
             print("   (this step may need administrator/root rights)")
 
     # manual-only tools that cannot be detected

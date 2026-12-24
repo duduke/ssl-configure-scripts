@@ -1,0 +1,364 @@
+"""Behaviour of the scripts themselves. Needs only Python and openssl, and never touches the real home folder."""
+import contextlib, io, json, os, ssl, stat, subprocess, sys, unittest
+from unittest import mock
+
+from tests.support import (InspectedServer, Pki, WINDOWS, clean_env, copy_scripts, read, temp_dir, write)
+import ns_configure_tools as n
+import ns_tools_common as c
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.holder = unittest.TestCase()
+        cls.shared = temp_dir(cls.holder)
+        cls.pki = Pki(os.path.join(cls.shared, "a"), "Old")
+        cls.rotated = Pki(os.path.join(cls.shared, "b"), "New")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.holder.doCleanups()
+
+    def setUp(self):
+        self.home = temp_dir(self)
+        env = clean_env(self.home)
+        for patcher in (mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(c, "LOG_FILE", os.path.join(self.home, "test.log")),
+                        mock.patch.object(n, "BUILD_PATH", os.path.join(self.home, "built.pem"))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def quiet(self, func, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            result = func(*args)
+        self.output = out.getvalue()
+        return result
+
+    def stub(self, name, body="exit 0"):
+        """A fake executable on PATH that records its arguments in calls.txt."""
+        folder = os.path.join(self.home, "bin")
+        path = write(os.path.join(folder, name), '#!/bin/sh\necho "%s $*" >> "%s/calls.txt"\n%s\n' % (name, self.home, body))
+        os.chmod(path, 0o755)
+        if folder not in os.environ["PATH"].split(os.pathsep):
+            os.environ["PATH"] = folder + os.pathsep + os.environ["PATH"]
+
+    def calls(self):
+        return read(os.path.join(self.home, "calls.txt")).splitlines()
+
+    def tool(self, prefix):
+        return next(t for t in c.TOOLS if t["name"].startswith(prefix))
+
+
+class Certificates(Base):
+    def test_reads_pem_and_ignores_surrounding_text(self):
+        path = write(os.path.join(self.home, "x.pem"), "subject=whatever\n" + read(self.pki.root) + "trailing", newline="\r\n")
+        self.assertEqual(n.read_pem(path), read(self.pki.root))
+
+    def test_converts_der(self):
+        path = os.path.join(self.home, "x.cer")
+        with open(path, "wb") as f:
+            f.write(ssl.PEM_cert_to_DER_cert(read(self.pki.root)))
+        self.assertTrue(c.same_cert(n.read_pem(path), read(self.pki.root)))
+
+    def test_rejects_files_that_are_not_certificates(self):
+        fake = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydA==\n-----END CERTIFICATE-----\n"
+        for text in ("<html>please log in</html>", "", fake):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                n.read_pem(write(os.path.join(self.home, "bad.pem"), text))
+
+    def test_public_ca_download_trusts_the_netskope_certificates(self):
+        body = (read(self.pki.root) * 60).encode()
+        server = InspectedServer(self.pki, lambda handler: (200, "text/plain", body))
+        self.addCleanup(server.close)
+        with mock.patch.object(n, "CURL_CA_URL", server.url + "/cacert.pem"):
+            path = self.quiet(n.build_bundle, self.pki.root, self.pki.intermediate, None)
+        self.assertEqual(server.requests, ["GET /cacert.pem"], self.output)
+        self.assertEqual(c.count_certs(path), 62)
+        self.assertTrue(read(path).startswith(read(self.pki.intermediate) + read(self.pki.root)))
+
+    def test_truncated_public_ca_download_is_not_used(self):
+        server = InspectedServer(self.pki, lambda handler: (200, "text/plain", b"<html>blocked</html>"))
+        self.addCleanup(server.close)
+        with mock.patch.object(n, "CURL_CA_URL", server.url):
+            path = self.quiet(n.build_bundle, self.pki.root, self.pki.intermediate, None)
+        self.assertEqual(c.count_certs(path), 2)
+        self.assertIn("truncated", self.output)
+
+    def test_split_pem(self):
+        self.assertEqual(c.split_pem(self.pki.bundle, limit=2), [read(self.pki.intermediate), read(self.pki.root)])
+        self.assertEqual(len(c.split_pem(self.pki.bundle)), 3)
+
+
+class TenantApi(Base):
+    TOKEN = "s3cret-token"
+
+    def serve(self, respond):
+        server = InspectedServer(self.pki, respond)
+        self.addCleanup(server.close)
+        os.environ["SSL_CERT_FILE"] = self.pki.bundle          # the tenant's own certificate is a public one
+        self.server = server
+        return "127.0.0.1:%d" % server.port
+
+    def certificates(self, *pems):
+        body = json.dumps({"certificates": [{"certificate": p} for p in pems]}).encode()
+        return lambda handler: (200, "application/json", body)
+
+    def test_download_builds_an_intermediate_first_bundle(self):
+        host = self.serve(self.certificates(read(self.pki.root), read(self.pki.intermediate)))
+        with mock.patch.object(n, "download", return_value=read(self.pki.root) * 60):
+            path = self.quiet(n.bundle_from_api, host, self.TOKEN, None)
+        self.assertTrue(read(path).startswith(read(self.pki.intermediate) + read(self.pki.root)))
+        self.assertNotIn(self.TOKEN, self.output + read(c.LOG_FILE))
+        self.assertEqual(self.server.requests, ["GET " + n.CERT_API_PATH])
+
+    def test_falls_back_to_the_classic_token_header(self):
+        good = self.certificates(read(self.pki.root))
+        host = self.serve(lambda h: good(h) if h.headers.get("Netskope-Api-Token") == self.TOKEN else (401, "text/plain", b""))
+        self.assertEqual(n.fetch_tenant_certs(host, self.TOKEN), [read(self.pki.root)])
+        self.assertEqual(len(self.server.requests), 2)
+
+    def test_errors_are_explained_without_the_token(self):
+        cases = {"rejected": (403, "text/plain", b""), "HTTP 500": (500, "text/plain", b""),
+                 "not JSON": (200, "text/html", b"<html>"), "no certificates": (200, "application/json", b'{"certificates": []}'),
+                 "no PEM": (200, "application/json", b'{"certificates": [{"certificate": "x"}]}')}
+        for message, answer in cases.items():
+            with self.subTest(message):
+                host = self.serve(lambda handler, answer=answer: answer)
+                with self.assertRaisesRegex(n.ApiError, message) as caught:
+                    n.fetch_tenant_certs(host, self.TOKEN)
+                self.assertNotIn(self.TOKEN, str(caught.exception))
+
+    def test_untrusted_tenant_never_receives_the_token(self):
+        host = self.serve(self.certificates(read(self.pki.root)))
+        os.environ["SSL_CERT_FILE"] = self.rotated.bundle
+        with self.assertRaisesRegex(n.ApiError, "could not connect"):
+            n.fetch_tenant_certs(host, self.TOKEN)
+        self.assertEqual(self.server.requests, [])
+
+    def test_clean_tenant(self):
+        self.assertEqual(n.clean_tenant(" https://me.eu.goskope.com/path "), "me.eu.goskope.com")
+        self.assertEqual(n.clean_tenant("me.goskope.com:8443"), "me.goskope.com:8443")
+        for bad in (None, "", "a b", "me@evil.example", "x?y"):
+            self.assertIsNone(n.clean_tenant(bad))
+
+
+@unittest.skipIf(WINDOWS, "shell profiles are macOS/Linux only")
+class ShellProfile(Base):
+    def profile(self):
+        return os.path.join(self.home, ".zshrc" if c.OS == "mac" else ".bashrc")
+
+    def test_keeps_existing_content_and_replaces_its_own_values(self):
+        write(self.profile(), "alias ll='ls -l'\n")
+        for value in ("/old.pem", "/new.pem", "/new.pem"):
+            self.assertTrue(c.set_env("GIT_SSL_CAINFO", value)[0])
+        c.set_env("AWS_CA_BUNDLE", "/new.pem")
+        text = read(self.profile())
+        self.assertTrue(text.startswith("alias ll='ls -l'\n"))
+        self.assertEqual(text.count("GIT_SSL_CAINFO"), 1)
+        self.assertNotIn("/old.pem", text)
+        self.assertEqual(text.count(">>> netskope-dev-tools >>>"), 1)
+
+    def test_path_with_spaces_survives_a_new_shell(self):
+        value = "/Library/Application Support/Netskope/x.pem"
+        c.set_env("SSL_CERT_FILE", value)
+        shell = "zsh" if c.OS == "mac" else "bash"
+        out = subprocess.run([shell, "-c", '. "$0"; printf %s "$SSL_CERT_FILE"', self.profile()], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(out.stdout, value)
+
+
+class ConfigFiles(Base):
+    def hgrc(self):
+        return os.path.join(self.home, "mercurial.ini" if WINDOWS else ".hgrc")
+
+    def test_hgrc_variants(self):
+        cases = {None: 1, "[ui]\nusername = me\n": 1, "[web]\ncacerts = /old\n[ui]\nusername = me\n": 1,
+                 "[web]\nport = 80\n[ui]\nusername = me\n": 1}
+        for start, count in cases.items():
+            with self.subTest(start):
+                if start is None:
+                    self.assertFalse(os.path.exists(self.hgrc()))
+                else:
+                    write(self.hgrc(), start)
+                for _ in range(2):
+                    self.assertTrue(c.hgrc_configure("/new.pem")[0])
+                text = read(self.hgrc())
+                self.assertEqual(text.count("cacerts = /new.pem"), count)
+                self.assertNotIn("/old", text)
+                self.assertEqual(text.count("[web]"), 1)
+                if start and "[ui]" in start:
+                    self.assertIn("username = me", text)
+
+    def test_curlrc_is_not_duplicated(self):
+        path = write(os.path.join(self.home, ".curlrc"), "--silent\n")
+        c.write_curlrc()
+        c.write_curlrc()
+        self.assertEqual(read(path), "--silent\n--ca-native\n--ssl-revoke-best-effort\n")
+
+
+class Versions(Base):
+    def test_node_system_ca_support(self):
+        expected = {None: False, (20, 19): False, (22, 18): False, (22, 19): True, (23, 11): False,
+                    (24, 5): False, (24, 6): True, (25, 0): True}
+        for version, supported in expected.items():
+            self.assertEqual(c.node_supports_system_ca_env(version), supported, version)
+
+    @unittest.skipIf(WINDOWS, "uses shell stubs")
+    def test_yarn_setting_per_version(self):
+        for version, args in (("1.22.22", "config set cafile /b.pem"), ("4.9.0", "config set --home httpsCaFilePath /b.pem")):
+            with self.subTest(version):
+                self.stub("yarn", 'if [ "$1" = --version ]; then echo %s; fi' % version)
+                self.assertTrue(c.yarn_configure("/b.pem")[0])
+                self.assertEqual(self.calls()[-1], "yarn " + args)
+
+
+class Dispatch(Base):
+    def test_every_entry_uses_a_known_method(self):
+        known = {"env", "cmd", "curlrc", "keytool", "linux_store", "winget", "node_sysca", "yarn", "hgrc",
+                 "manual", "os_store", "depends", "linux_store_hint"}
+        names = set()
+        for t in c.TOOLS:
+            with self.subTest(t["name"]):
+                self.assertIn(t["method"], known)
+                self.assertTrue(set(t["platforms"]) <= set(c.ALL))
+                self.assertIn("var" if t["method"] == "env" else "cmd" if t["method"] == "cmd" else "name", t)
+                self.assertNotIn(t["name"], names)
+                names.add(t["name"])
+                if t.get("needs_root"):
+                    self.assertEqual(t.get("scope"), "machine")
+
+    @unittest.skipIf(WINDOWS, "uses shell stubs")
+    def test_livepatch_command(self):
+        self.stub("canonical-livepatch")
+        self.assertEqual(c.apply_tool(self.tool("Ubuntu Livepatch"), "/b.pem")[0], "ok")
+        self.assertEqual(self.calls(), ["canonical-livepatch config ca-certs=/b.pem"])
+
+    @unittest.skipIf(WINDOWS, "uses shell stubs")
+    def test_winget_falls_back_to_the_policy(self):
+        self.stub("winget", "exit 1")
+        self.stub("reg")
+        self.assertEqual(c.apply_tool(self.tool("WinGet"), "/b.pem")[0], "ok")
+        self.assertIn("EnableBypassCertificatePinningForMicrosoftStore", self.calls()[-1])
+
+    @unittest.skipIf(WINDOWS, "uses shell stubs")
+    def test_failures_are_reported(self):
+        self.stub("composer", "echo broken >&2; exit 3")
+        self.assertEqual(c.apply_tool(self.tool("Composer"), "/b.pem"), ("fail", "broken"))
+        os.environ["PATH"] = self.home
+        self.assertEqual(c.apply_tool(self.tool("Conda"), "/b.pem"), ("fail", "conda not found"))
+
+    @unittest.skipUnless(WINDOWS, "Windows only")
+    def test_runs_cmd_files(self):
+        path = write(os.path.join(self.home, "bin", "composer.cmd"), '@echo %*>"%~dp0calls.txt"\n')
+        os.environ["PATH"] = os.path.dirname(path) + os.pathsep + os.environ["PATH"]
+        self.assertEqual(c.apply_tool(self.tool("Composer"), r"C:\Pro gram\b.pem")[0], "ok")
+        self.assertIn("cafile", read(os.path.join(self.home, "bin", "calls.txt")))
+
+    @unittest.skipIf(WINDOWS, "file modes")
+    def test_installed_bundle_is_readable_by_everyone(self):
+        os.environ["NS_BUNDLE_DIR"] = os.path.join(self.home, "store")
+        os.chmod(self.pki.bundle, 0o600)
+        old = os.umask(0o077)
+        try:
+            dest = c.install_bundle(self.pki.bundle)
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), 0o644)
+
+
+class JavaRotation(Base):
+    def setUp(self):
+        super().setUp()
+        self.keytool = c.find_exe("keytool")
+        if not self.keytool:
+            self.skipTest("keytool is not installed")
+        self.store = os.path.join(self.home, "jdk", "lib", "security", "cacerts")
+        os.makedirs(os.path.dirname(self.store))
+        subprocess.run([self.keytool, "-importcert", "-noprompt", "-alias", "other", "-file", self.rotated.root,
+                        "-keystore", self.store, "-storepass", "changeit"], check=True, stderr=subprocess.DEVNULL)
+        os.environ["JAVA_HOME"] = os.path.join(self.home, "jdk")
+
+    def stored(self, alias):
+        return subprocess.run([self.keytool, "-exportcert", "-rfc", "-alias", alias, "-keystore", self.store,
+                               "-storepass", "changeit"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+
+    def test_import_repeat_and_rotate(self):
+        for pki, word in ((self.pki, "ok"), (self.pki, "already present"), (self.rotated, "replaced")):
+            ok, detail = c.java_import(pki.bundle)
+            self.assertTrue(ok, detail)
+            self.assertEqual(detail, "netskope-intermediate: %s; netskope-root: %s" % (word, word))
+            self.assertTrue(c.same_cert(self.stored("netskope-root"), read(pki.root)))
+            self.assertTrue(c.same_cert(self.stored("netskope-intermediate"), read(pki.intermediate)))
+
+
+class Scripts(Base):
+    """The two scripts, run as a person or an MDM agent would."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = copy_scripts(temp_dir(self))
+        os.environ["NS_BUNDLE_DIR"] = os.path.join(self.home, "store")
+
+    def script(self, name, *args, answers=""):
+        r = subprocess.run([sys.executable, os.path.join(self.folder, name)] + list(args), input=answers,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=self.home, timeout=120)
+        return r.returncode, r.stdout
+
+    def log(self):
+        return read(os.path.join(self.folder, "ns_tools.log"))
+
+    def config(self, **values):
+        write(os.path.join(self.folder, "ns_tools_config.json"), json.dumps(dict(dict(os=c.OS, selected=[]), **values)))
+
+    def test_dry_run_leaves_only_the_log(self):
+        answers = "n\n\n%s\n%s\n%s\n" % (self.pki.root, self.pki.intermediate, self.pki.bundle)
+        before = sorted(os.listdir(self.home))
+        code, out = self.script("ns_configure_tools.py", "--dry-run", "--all", answers=answers)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Bundle OK: 5 certificates", out)
+        self.assertEqual(sorted(set(os.listdir(self.folder)) - {"__pycache__"}),
+                         sorted(["ns_configure_tools.py", "ns_deploy_tools.py", "ns_tools.log", "ns_tools_common.py"]))
+        self.assertEqual(sorted(os.listdir(self.home)), before)
+
+    def test_wrong_certificate_file_stops_with_an_explanation(self):
+        bad = write(os.path.join(self.home, "login.pem"), "<html>")
+        code, out = self.script("ns_configure_tools.py", answers="n\n\n%s\n%s\n\n" % (bad, self.pki.intermediate))
+        self.assertEqual(code, 1)
+        self.assertIn("is not a certificate file", out)
+
+    def test_deploy_exit_codes(self):
+        run = lambda *args: self.script("ns_deploy_tools.py", *args)[0]
+        self.assertEqual(run(), 2)                                             # no bundle
+        self.assertEqual(run("--bundle", self.pki.root), 2)                    # too few certificates
+        self.assertEqual(run("--bundle", self.pki.bundle), 2)                  # no config
+        write(os.path.join(self.folder, "ns_tools_config.json"), "{broken")
+        self.assertEqual(run("--bundle", self.pki.bundle), 2)
+        self.config(os="other")
+        self.assertEqual(run("--bundle", self.pki.bundle), 2)
+
+    @unittest.skipIf(WINDOWS or c.is_root(), "needs an ordinary macOS/Linux account")
+    def test_deploy_as_an_ordinary_user(self):
+        self.config(selected=["Git", "Mercurial", "Gone in this version"])
+        code, out = self.script("ns_deploy_tools.py", "--bundle", self.pki.bundle)
+        self.assertEqual(code, 0, out + self.log())
+        self.assertIn("[SKIP] Gone in this version", self.log())
+        self.assertIn("cacerts = " + os.path.join(self.home, "store"), read(os.path.join(self.home, ".hgrc")))
+        self.stub("composer", "exit 1")
+        self.config(selected=["Composer"])
+        self.assertEqual(self.script("ns_deploy_tools.py", "--bundle", self.pki.bundle)[0], 1)
+        self.assertEqual(self.script("ns_deploy_tools.py", "--bundle", self.pki.bundle, "--user", "root")[0], 2)
+
+    @unittest.skipIf(WINDOWS or not c.is_root(), "needs root")
+    def test_root_without_a_user_changes_nothing(self):
+        self.config(selected=["Git"])
+        self.stub("who")
+        self.stub("loginctl")
+        self.stub("stat", "echo root")
+        code, out = self.script("ns_deploy_tools.py", "--bundle", self.pki.bundle)
+        self.assertEqual(code, 2, self.log())
+        self.assertIn("nobody is logged in", self.log())
+        self.assertFalse(os.path.exists(os.path.join(self.home, "store")))
+        self.assertEqual(self.script("ns_deploy_tools.py", "--bundle", self.pki.bundle, "--user", "no-such-user")[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

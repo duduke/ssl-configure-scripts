@@ -13,10 +13,13 @@ Each tool entry describes:
                os_store -> relies on the OS certificate store (no action here)
                depends  -> covered by another tool's configuration
   platforms: which OSes the entry applies to (win / mac / linux)
+  scope    : "machine" for steps that change the whole machine; everything else belongs to one user's account
+  windows_env: further variables an "env" entry needs on Windows
+  system_env : variables set machine-wide instead, when Windows runs the script as SYSTEM
 
 Based on the "SSL Inspection - Development Tools / CLI Tools" Confluence article.
 """
-import json, os, platform, shutil, subprocess, sys
+import functools, json, os, platform, shutil, ssl, subprocess, sys, tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0] else __file__))
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "ns_tools_config.json")
@@ -55,12 +58,13 @@ ALL = ("win", "mac", "linux")
 TOOLS = [
     # ---- environment-variable based tools ----
     dict(name="OpenSSL / Ruby / Go / GLab / svn / Fastlane", exes=["openssl", "ruby", "go", "glab", "svn", "fastlane"],
-         method="env", var="SSL_CERT_FILE", platforms=ALL),
+         method="env", var="SSL_CERT_FILE", platforms=ALL,
+         note="On Windows and macOS, Go programs (including GLab) ignore SSL_CERT_FILE and read only the OS store"),
     dict(name="cURL / Yum / pip (libcurl)", exes=["curl"], method="env", var="SSL_CERT_FILE", platforms=("mac", "linux"),
          note="Shares SSL_CERT_FILE with OpenSSL"),
     dict(name="cURL (Windows)", exes=["curl"], method="curlrc", platforms=("win",)),
     dict(name="Git", exes=["git"], method="env", var="GIT_SSL_CAINFO", platforms=ALL,
-         note="On Windows with Git > 2.14 you can instead run: git config --global http.sslbackend schannel"),
+         note="Git for Windows set to the schannel backend ignores this and reads the Windows store, where the Netskope client installs its certificate"),
     dict(name="Python Requests / Azure CLI / pip / oci-cli / OpenAI(py)", exes=["python", "python3", "pip", "pip3", "az", "oci"],
          method="env", var="REQUESTS_CA_BUNDLE", platforms=ALL,
          note="Python 3.13+ enables strict X.509 checks; an older tenant CA without Authority Key Identifier fails with 'Missing Authority Key Identifier' even with the bundle set"),
@@ -72,27 +76,32 @@ TOOLS = [
          note="Sets NODE_USE_SYSTEM_CA=1 on Node 22.19+ / 24.6+ (in addition to NODE_EXTRA_CA_CERTS). Needs the Netskope cert in the OS store; older Node ignores it"),
     # ---- tools configured through their own CLI ----
     dict(name="gcloud CLI", exes=["gcloud"], method="cmd",
-         cmd=["gcloud", "config", "set", "core/custom_ca_certs_file", "{bundle}"], platforms=ALL),
+         cmd=["gcloud", "config", "set", "core/custom_ca_certs_file", "{bundle}"], platforms=ALL,
+         system_env=["CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE"]),
     dict(name="npm / pnpm / Shopify", exes=["npm", "pnpm"], method="cmd",
-         cmd=["npm", "config", "set", "cafile", "{bundle}"], platforms=ALL),
+         cmd=["npm", "config", "set", "cafile", "{bundle}"], platforms=ALL,
+         system_env=["npm_config_cafile"]),
     dict(name="Yarn (Classic 1.x: cafile / Berry 2+: httpsCaFilePath)", exes=["yarn"], method="yarn", platforms=ALL,
+         system_env=["npm_config_cafile", "YARN_HTTPS_CA_FILE_PATH"],
          note="Version-dependent. Berry stores the setting in .yarnrc.yml; NODE_EXTRA_CA_CERTS (NodeJS entry) is also needed there"),
     dict(name="Composer", exes=["composer"], method="cmd",
          cmd=["composer", "config", "--global", "cafile", "{bundle}"], platforms=ALL,
+         system_env=["SSL_CERT_FILE"],
          note="Alternative: openssl.cafile in php.ini"),
     dict(name="Conda", exes=["conda"], method="cmd",
          cmd=["conda", "config", "--set", "ssl_verify", "{bundle}"], platforms=ALL,
+         system_env=["CONDA_SSL_VERIFY"],
          note="Points ssl_verify at the bundle (must contain root + intermediate). Alternative: 'ssl_verify truststore' needs Conda >= 23.9 and Python >= 3.10"),
     dict(name="Ubuntu Livepatch", exes=["canonical-livepatch"], method="cmd",
-         cmd=["canonical-livepatch", "config", "ca-certs={bundle}"], platforms=("linux",), needs_root=True),
+         cmd=["canonical-livepatch", "config", "ca-certs={bundle}"], platforms=("linux",), needs_root=True, scope="machine"),
     # ---- Java keystore based ----
-    dict(name="Java (keystore import)", exes=["keytool"], method="keytool", platforms=ALL, needs_root=True,
+    dict(name="Java (keystore import)", exes=["keytool"], method="keytool", platforms=ALL, needs_root=True, scope="machine",
          note="Imports the bundle into $JAVA_HOME cacerts. Covers Gradle and Maven."),
     dict(name="Maven (OS trust store alternative)", exes=["mvn"], method="manual", platforms=ALL,
          note="Use -Djavax.net.ssl.trustStoreType (Windows-ROOT / KeychainStore) in MAVEN_OPTS - NOT keyStoreType. Windows-ROOT only sees the current user store; JDK 19+ adds Windows-ROOT-LOCALMACHINE"),
     # ---- OS certificate store ----
     dict(name="Linux OS store (Zypper, VMs)", exes=["update-ca-certificates", "update-ca-trust"], method="linux_store",
-         platforms=("linux",), needs_root=True),
+         platforms=("linux",), needs_root=True, scope="machine"),
     # ---- tools that rely on the OS store (informational) ----
     dict(name="Volta", exes=["volta"], method="depends", platforms=ALL,
          note="OS-store support is unreliable (open Volta issue: not all system certs are used). Covered by NODE_EXTRA_CA_CERTS from the NodeJS entry"),
@@ -105,9 +114,10 @@ TOOLS = [
     dict(name="Mercurial", exes=["hg"], method="hgrc", platforms=ALL,
          note="Mercurial does NOT use the OS store on any platform; sets [web] cacerts in the user hgrc"),
     # ---- special cases ----
-    dict(name="WinGet", exes=["winget"], method="winget", platforms=("win",), needs_root=True),
+    dict(name="WinGet", exes=["winget"], method="winget", platforms=("win",), needs_root=True, scope="machine"),
     dict(name="Cargo (Rust)", exes=["cargo"], method="env", var="CARGO_HTTP_CAINFO", platforms=ALL,
-         note="Uses CARGO_HTTP_CAINFO; also needs the Git setting"),
+         windows_env={"CARGO_HTTP_CHECK_REVOKE": "false"},
+         note="Uses CARGO_HTTP_CAINFO; also needs the Git setting. On Windows the revocation check is turned off, because it fails on inspection certificates that carry no revocation address"),
     dict(name="SwiftPM", exes=["swift", "xcodebuild"], method="manual", platforms=("mac",),
          note="Run: xcodebuild -resolvePackageDependencies -scmProvider system (Xcode < 12.5)"),
     # ---- manual / GUI ----
@@ -144,6 +154,40 @@ def log(msg, quiet=False):
         print(line)
 
 
+def read_text(path):
+    """Contents of a text file, or "" when it does not exist."""
+    if not os.path.exists(path):
+        return ""
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+        return f.read()
+
+
+def write_text(path, text):
+    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(text)
+
+
+# ----------------------------------------------------------- finding tools
+def find_exe(name):
+    """Full path of an executable, or None. On Windows many tools (npm, yarn, gcloud, conda, composer) are .cmd or .bat
+    files, which subprocess can only start by their full name."""
+    if OS == "win" and not os.path.splitext(name)[1]:
+        for ext in (".exe", ".cmd", ".bat", ".com"):
+            path = shutil.which(name + ext)
+            if path:
+                return path
+    return shutil.which(name)
+
+
+def run(cmd, timeout=120):
+    """Run a command whose first item is a tool name. Raises OSError when the tool is missing."""
+    exe = find_exe(cmd[0])
+    if not exe:
+        raise FileNotFoundError("%s not found" % cmd[0])
+    return subprocess.run([exe] + list(cmd[1:]), capture_output=True, text=True, errors="replace",
+                          stdin=subprocess.DEVNULL, timeout=timeout)
+
+
 # ------------------------------------------------------------ bundle utils
 def count_certs(path):
     try:
@@ -161,17 +205,130 @@ def install_bundle(src):
         dest = os.path.join(dest_dir, BUNDLE_NAME)
         if os.path.abspath(src) != os.path.abspath(dest):
             shutil.copyfile(src, dest)
+            if OS != "win":
+                os.chmod(dest, 0o644)      # every user's tools must be able to read it
         return dest
-    except (OSError, PermissionError):
+    except OSError as e:
+        log("WARNING: could not install the bundle in %s (%s). The tools will use %s, so do not move or delete it."
+            % (dest_dir, e, os.path.abspath(src)))
         return os.path.abspath(src)
+
+
+# ------------------------------------------------- whose account to configure
+_windows_target = None       # profile folder to configure when running as SYSTEM
+
+
+@functools.lru_cache(maxsize=None)
+def is_windows_system():
+    """True when running as the Windows SYSTEM account, as MDM agents do."""
+    return OS == "win" and "S-1-5-18" in run(["whoami", "/user", "/fo", "csv", "/nh"]).stdout
+
+
+def is_root():
+    return OS != "win" and os.geteuid() == 0
+
+
+def user_profile_dir():
+    """The Windows profile folder that per-user files belong in."""
+    if is_windows_system():
+        if not _windows_target:
+            raise OSError("no logged-in user to configure; pass --user NAME")
+        return _windows_target
+    return os.environ.get("USERPROFILE", os.path.expanduser("~"))
+
+
+def set_windows_target(user=None):
+    """Find the profile folder of `user`, or of the logged-in user. Returns it, or None."""
+    global _windows_target
+    script = ("$n = $env:NS_TARGET_USER; if (-not $n) { $n = (Get-CimInstance Win32_ComputerSystem).UserName }; "
+              "if ($n) { $s = (New-Object Security.Principal.NTAccount($n)).Translate("
+              "[Security.Principal.SecurityIdentifier]).Value; "
+              "(Get-ItemProperty \"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\$s\")"
+              ".ProfileImagePath }")
+    env = dict(os.environ, NS_TARGET_USER=user or "")
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                       capture_output=True, text=True, errors="replace", env=env, timeout=60)
+    path = r.stdout.strip()
+    _windows_target = path if path and os.path.isdir(path) else None
+    return _windows_target
+
+
+def logged_in_user():
+    """macOS/Linux: the person using this machine when the script runs as root, or None."""
+    candidates = [os.environ.get("SUDO_USER")]
+    try:
+        if OS == "mac":
+            candidates.append(run(["stat", "-f", "%Su", "/dev/console"]).stdout.strip())
+        else:
+            candidates += [line.split()[0] for line in run(["who"]).stdout.splitlines() if line.split()]
+            if shutil.which("loginctl"):
+                rows = [line.split() for line in run(["loginctl", "list-sessions", "--no-legend"]).stdout.splitlines()]
+                candidates += [row[2] for row in rows if len(row) > 2 and int(row[1]) >= 1000]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    for name in candidates:
+        if name and name not in ("root", "loginwindow", "_mbsetupuser"):
+            return name
+    return None
+
+
+def user_path(shell):
+    """PATH as the user's own shell sets it. root's PATH misses Homebrew, nvm, conda and similar."""
+    try:
+        r = subprocess.run([shell, "-lic", 'printf "\\nNS_PATH=%s\\n" "$PATH"'], capture_output=True, text=True,
+                           errors="replace", stdin=subprocess.DEVNULL, timeout=20, start_new_session=True)
+        found = [line[len("NS_PATH="):] for line in r.stdout.splitlines() if line.startswith("NS_PATH=")]
+        return found[-1] if found else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def apply_as_user(user, tools, bundle):
+    """macOS/Linux, running as root: apply the tools in a child process that has become `user`, so that settings land
+    in that user's home folder and the files belong to them. Returns a list of (name, status, detail)."""
+    import pwd
+    account = pwd.getpwnam(user)
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.close(read_fd)
+            os.initgroups(user, account.pw_gid)
+            os.setgid(account.pw_gid)
+            os.setuid(account.pw_uid)
+            os.umask(0o022)
+            shell = account.pw_shell or "/bin/sh"
+            for var in list(os.environ):
+                if var.startswith(("SUDO_", "XDG_")):
+                    del os.environ[var]
+            os.environ.update(HOME=account.pw_dir, USER=user, LOGNAME=user, SHELL=shell)
+            os.chdir(account.pw_dir)
+            path = user_path(shell)
+            if path:
+                os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
+            with os.fdopen(write_fd, "w", encoding="utf-8") as out:
+                for tool in tools:
+                    out.write(json.dumps([tool["name"]] + list(apply_tool(tool, bundle))) + "\n")
+                    out.flush()
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "r", encoding="utf-8") as f:
+        results = [tuple(json.loads(line)) for line in f]
+    os.waitpid(pid, 0)
+    done = {name for name, _, _ in results}
+    return results + [(t["name"], "fail", "could not run as %s" % user) for t in tools if t["name"] not in done]
 
 
 # ----------------------------------------------------------------- setters
 def set_env(var, value):
-    """Persistently set an environment variable for the current user (or machine if admin)."""
+    """Persistently set an environment variable for the current user, or for the whole machine when Windows runs
+    the script as SYSTEM (SYSTEM's own user variables are never seen by the people who use the machine)."""
     os.environ[var] = value
     if OS == "win":
-        r = subprocess.run(["setx", var, value], capture_output=True, text=True)
+        r = run(["setx", var, value] + (["/M"] if is_windows_system() else []))
         return r.returncode == 0, (r.stdout + r.stderr).strip()
     # mac / linux: append to a managed block in the shell profile
     marker_start, marker_end = "# >>> netskope-dev-tools >>>", "# <<< netskope-dev-tools <<<"
@@ -181,7 +338,7 @@ def set_env(var, value):
         if OS == "linux" and prof.endswith(".zshrc") and not os.path.exists(prof):
             continue
         try:
-            text = open(prof, "r", encoding="utf-8").read() if os.path.exists(prof) else ""
+            text = read_text(prof)
             block = ""
             if marker_start in text:
                 pre, rest = text.split(marker_start, 1)
@@ -193,7 +350,7 @@ def set_env(var, value):
             else:
                 block = "\n" + marker_start + "\n" + 'export %s="%s"' % (var, value) + "\n" + marker_end + "\n"
                 text += block
-            open(prof, "w", encoding="utf-8").write(text)
+            write_text(prof, text)
             ok = True
         except OSError as e:
             return False, str(e)
@@ -201,20 +358,17 @@ def set_env(var, value):
 
 
 def run_cmd(cmd, bundle):
-    cmd = [c.replace("{bundle}", bundle) for c in cmd]
-    if not shutil.which(cmd[0]):
-        return False, "%s not found" % cmd[0]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        r = run([c.replace("{bundle}", bundle) for c in cmd])
         return r.returncode == 0, (r.stdout + r.stderr).strip()
     except Exception as e:
         return False, str(e)
 
 
 def write_curlrc():
-    path = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), ".curlrc")
+    path = os.path.join(user_profile_dir(), ".curlrc")
     try:
-        existing = open(path).read() if os.path.exists(path) else ""
+        existing = read_text(path)
         add = ""
         for line in ("--ca-native", "--ssl-revoke-best-effort"):
             if line not in existing:
@@ -229,7 +383,7 @@ def write_curlrc():
 
 def split_pem(path, limit=None):
     """Return a list of individual PEM certificate blocks from a bundle."""
-    text = open(path, "r", encoding="utf-8", errors="ignore").read()
+    text = read_text(path)
     blocks, cur, inside = [], [], False
     for line in text.splitlines():
         if "BEGIN CERTIFICATE" in line:
@@ -244,68 +398,105 @@ def split_pem(path, limit=None):
     return blocks
 
 
-def java_import(bundle):
-    """keytool imports a single certificate per call, so import only the Netskope
-    Intermediate and Root (the first two certificates in the bundle), not the whole file."""
-    java_home = os.environ.get("JAVA_HOME")
-    keytool = shutil.which("keytool") or (os.path.join(java_home, "bin", "keytool") if java_home else None)
-    if not keytool:
-        return False, "keytool not found"
-    # -cacerts (Java 9+) targets the default keystore; fall back to JAVA_HOME path
-    base = [keytool, "-import", "-noprompt", "-trustcacerts", "-storepass", "changeit"]
-    if java_home and os.path.exists(os.path.join(java_home, "lib", "security", "cacerts")):
-        base += ["-keystore", os.path.join(java_home, "lib", "security", "cacerts")]
-    else:
-        base += ["-cacerts"]
+def netskope_certs(bundle):
+    """The Netskope Intermediate and Root: by convention the first two certificates of the bundle."""
     certs = split_pem(bundle, limit=2)
     if len(certs) < 2:
-        return False, "bundle has fewer than 2 certificates"
-    import tempfile
-    msgs, ok_all = [], True
-    for alias, pem in zip(("netskope-intermediate", "netskope-root"), certs):
-        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as tf:
-            tf.write(pem)
-            tmp = tf.name
+        raise ValueError("bundle has fewer than 2 certificates")
+    return list(zip(("netskope-intermediate", "netskope-root"), certs))
+
+
+def same_cert(pem_a, pem_b):
+    try:
+        return ssl.PEM_cert_to_DER_cert(pem_a.strip()) == ssl.PEM_cert_to_DER_cert(pem_b.strip())
+    except ValueError:
+        return False
+
+
+def java_import(bundle):
+    """keytool imports a single certificate per call, so import only the Netskope Intermediate and Root.
+    A certificate already stored under the same alias is replaced when it differs (tenant CA rotation)."""
+    java_home = os.environ.get("JAVA_HOME")
+    keytool = find_exe("keytool") or (os.path.join(java_home, "bin", "keytool") if java_home else None)
+    if not keytool:
+        return False, "keytool not found"
+    # -cacerts (Java 9+) targets the default keystore; prefer the JAVA_HOME one when it is there
+    store = ["-storepass", "changeit"]
+    if java_home and os.path.exists(os.path.join(java_home, "lib", "security", "cacerts")):
+        store += ["-keystore", os.path.join(java_home, "lib", "security", "cacerts")]
+    else:
+        store += ["-cacerts"]
+
+    def call(*args):
+        return subprocess.run([keytool] + list(args) + store, capture_output=True, text=True, errors="replace")
+
+    def import_cert(alias, pem):
+        fd, tmp = tempfile.mkstemp(suffix=".pem")
         try:
-            r = subprocess.run(base + ["-alias", alias, "-file", tmp], capture_output=True, text=True)
-            out = (r.stdout + r.stderr).strip()
-            already = "already exists" in out
-            if r.returncode != 0 and not already:
-                ok_all = False
-            msgs.append("%s: %s" % (alias, "already present" if already else ("ok" if r.returncode == 0 else out[-120:])))
+            with os.fdopen(fd, "w") as f:
+                f.write(pem)
+            return call("-importcert", "-noprompt", "-trustcacerts", "-alias", alias, "-file", tmp)
         finally:
             os.unlink(tmp)
+
+    msgs, ok_all = [], True
+    for alias, pem in netskope_certs(bundle):
+        old = call("-exportcert", "-rfc", "-alias", alias)
+        old_pem = None
+        if old.returncode == 0 and "-----BEGIN" in old.stdout:
+            old_pem = old.stdout[old.stdout.index("-----BEGIN"):]
+        if old_pem and same_cert(old_pem, pem):
+            msgs.append("%s: already present" % alias)
+            continue
+        if old_pem:
+            r = call("-delete", "-alias", alias)
+            if r.returncode != 0:
+                ok_all = False
+                msgs.append("%s: could not replace the old certificate: %s" % (alias, (r.stdout + r.stderr).strip()[-120:]))
+                continue
+        r = import_cert(alias, pem)
+        if r.returncode == 0:
+            msgs.append("%s: %s" % (alias, "replaced" if old_pem else "ok"))
+        else:
+            ok_all = False
+            msgs.append("%s: %s" % (alias, (r.stdout + r.stderr).strip()[-120:]))
+            if old_pem:
+                import_cert(alias, old_pem)
     return ok_all, "; ".join(msgs)
 
 
 def linux_store_install(bundle):
+    """Add the Netskope Intermediate and Root as one file each: the update tools expect a single certificate per file,
+    and the public CAs of the bundle are already in the OS store."""
     if shutil.which("update-ca-certificates"):
-        dest = "/usr/local/share/ca-certificates/netskope-cert-bundle.crt"
-        cmd = ["update-ca-certificates"]
+        dest_dir, ext, cmd = "/usr/local/share/ca-certificates", ".crt", ["update-ca-certificates"]
     elif shutil.which("update-ca-trust"):
-        dest = "/etc/pki/ca-trust/source/anchors/netskope-cert-bundle.pem"
-        cmd = ["update-ca-trust"]
+        dest_dir, ext, cmd = "/etc/pki/ca-trust/source/anchors", ".pem", ["update-ca-trust"]
     else:
         return False, "no update-ca tool found"
     try:
-        shutil.copyfile(bundle, dest)
-        os.chmod(dest, 0o644)
-    except (OSError, PermissionError) as e:
+        for name, pem in netskope_certs(bundle):
+            dest = os.path.join(dest_dir, name + ext)
+            with open(dest, "w", encoding="ascii") as f:
+                f.write(pem)
+            os.chmod(dest, 0o644)
+        old = os.path.join(dest_dir, "netskope-cert-bundle" + ext)     # written by earlier versions
+        if os.path.exists(old):
+            os.unlink(old)
+    except OSError as e:
         return False, "need root: %s" % e
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = run(cmd)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
 def winget_bypass():
     """Preferred: the supported winget admin setting. Fallback: the group-policy registry value."""
-    if shutil.which("winget"):
-        r = subprocess.run(["winget", "settings", "--enable", "BypassCertificatePinningForMicrosoftStore"],
-                           capture_output=True, text=True)
+    if find_exe("winget"):
+        r = run(["winget", "settings", "--enable", "BypassCertificatePinningForMicrosoftStore"])
         if r.returncode == 0:
             return True, "winget admin setting enabled"
-    r = subprocess.run(["reg", "add", r"HKLM\Software\Policies\Microsoft\Windows\AppInstaller",
-                        "/v", "EnableBypassCertificatePinningForMicrosoftStore", "/t", "REG_DWORD", "/d", "1", "/f"],
-                       capture_output=True, text=True)
+    r = run(["reg", "add", r"HKLM\Software\Policies\Microsoft\Windows\AppInstaller",
+                        "/v", "EnableBypassCertificatePinningForMicrosoftStore", "/t", "REG_DWORD", "/d", "1", "/f"])
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
@@ -313,7 +504,7 @@ def winget_bypass():
 def yarn_major():
     """Return the major version of the installed yarn, or None."""
     try:
-        r = subprocess.run(["yarn", "--version"], capture_output=True, text=True, timeout=30)
+        r = run(["yarn", "--version"], timeout=30)
         return int(r.stdout.strip().split(".")[0])
     except Exception:
         return None
@@ -325,8 +516,9 @@ def yarn_configure(bundle):
     if major is None:
         return False, "could not determine yarn version"
     key = "cafile" if major < 2 else "httpsCaFilePath"
-    cmd = ["yarn", "config", "set", key, bundle]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    # without --home, Berry writes to the project in the current directory instead of the user's own config
+    cmd = ["yarn", "config", "set"] + ([] if major < 2 else ["--home"]) + [key, bundle]
+    r = run(cmd, timeout=60)
     detail = "yarn %d: set %s" % (major, key)
     if major >= 2:
         detail += " (also relies on NODE_EXTRA_CA_CERTS)"
@@ -336,11 +528,11 @@ def yarn_configure(bundle):
 def hgrc_configure(bundle):
     """Mercurial reads web.cacerts from hgrc on every OS (it ignores the OS store)."""
     if OS == "win":
-        path = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "mercurial.ini")
+        path = os.path.join(user_profile_dir(), "mercurial.ini")
     else:
         path = os.path.expanduser("~/.hgrc")
     try:
-        text = open(path, "r", encoding="utf-8").read() if os.path.exists(path) else ""
+        text = read_text(path)
         lines = text.splitlines()
         out, in_web, done = [], False, False
         for line in lines:
@@ -359,8 +551,7 @@ def hgrc_configure(bundle):
             done = True
         if not done:
             out += ["", "[web]", "cacerts = %s" % bundle]
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
+        write_text(path, "\n".join(out) + "\n")
         return True, "web.cacerts set in %s" % path
     except OSError as e:
         return False, str(e)
@@ -369,7 +560,7 @@ def hgrc_configure(bundle):
 def node_version():
     """Return (major, minor) of the installed Node.js, or None."""
     try:
-        r = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=30)
+        r = run(["node", "--version"], timeout=30)
         parts = r.stdout.strip().lstrip("v").split(".")
         return int(parts[0]), int(parts[1])
     except Exception:
@@ -401,9 +592,23 @@ def node_sysca_configure(bundle):
 # ------------------------------------------------------------- dispatcher
 def apply_tool(tool, bundle):
     """Apply one tool entry. Returns (status, detail). status: ok / fail / manual / info"""
+    try:
+        return _apply_tool(tool, bundle)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return "fail", str(e)
+
+
+def _apply_tool(tool, bundle):
     m = tool["method"]
+    if is_windows_system() and tool.get("system_env"):
+        # The tool's own CLI would write to SYSTEM's profile. Its environment variables work for every user.
+        results = [set_env(var, bundle) for var in tool["system_env"]]
+        return ("ok" if all(ok for ok, _ in results) else "fail"), "machine-wide " + ", ".join(tool["system_env"])
     if m == "env":
         ok, d = set_env(tool["var"], bundle)
+        for var, value in (tool.get("windows_env", {}) if OS == "win" else {}).items():
+            extra_ok, extra = set_env(var, value)
+            ok, d = ok and extra_ok, "%s; %s=%s %s" % (d, var, value, extra)
     elif m == "cmd":
         ok, d = run_cmd(tool["cmd"], bundle)
     elif m == "curlrc":
@@ -431,10 +636,20 @@ def apply_tool(tool, bundle):
     return ("ok" if ok else "fail"), d
 
 
+def apply_tools(tools, bundle, user=None):
+    """Apply several tools and return a list of (name, status, detail). With `user` (macOS/Linux, running as root),
+    only the machine-wide steps run as root and the others run as that user."""
+    if not user:
+        return [(t["name"],) + apply_tool(t, bundle) for t in tools]
+    results = [(t["name"],) + apply_tool(t, bundle) for t in tools if t.get("scope") == "machine"]
+    per_user = [t for t in tools if t.get("scope") != "machine"]
+    return results + (apply_as_user(user, per_user, bundle) if per_user else [])
+
+
 def tools_for_this_os():
     return [t for t in TOOLS if OS in t["platforms"]]
 
 
 def detect(tool):
     """True if any of the tool's executables is on PATH."""
-    return any(shutil.which(e) for e in tool.get("exes", []))
+    return any(find_exe(e) for e in tool.get("exes", []))
