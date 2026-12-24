@@ -64,7 +64,10 @@ jobs:
       - name: Install the tools the runner image lacks
         run: |
           pip install requests mercurial oci-cli
-          npm install --global pnpm heroku
+          npm install --global pnpm
+          # on RUNNER_TEMP, because the global folder of Windows runners is on a much slower disk
+          npm install --prefix "$RUNNER_TEMP/heroku" heroku
+          echo "$RUNNER_TEMP/heroku/node_modules/.bin" >> "$GITHUB_PATH"
           npm install --prefix "$RUNNER_TEMP/yarn1" yarn@1
           npm install --prefix "$RUNNER_TEMP/yarn-berry" @yarnpkg/cli-dist
           echo "NS_TEST_YARN1=$RUNNER_TEMP/yarn1/node_modules/.bin" >> "$GITHUB_ENV"
@@ -88,7 +91,7 @@ jobs:
         run: |
           choco install -y --no-progress sliksvn
           echo "C:\\Program Files\\SlikSvn\\bin" >> "$GITHUB_PATH"
-          curl -fsSL -o "$RUNNER_TEMP/gcloud.zip" https://dl.google.com/dl/cloudsdk/channels/rapid/google-cloud-sdk.zip
+          curl -fsSL -o "$RUNNER_TEMP/gcloud.zip" https://storage.googleapis.com/cloud-sdk-release/google-cloud-cli-windows-x86_64.zip
           7z x -y -bso0 -o"$RUNNER_TEMP" "$RUNNER_TEMP/gcloud.zip"
           echo "$RUNNER_TEMP/google-cloud-sdk/bin" >> "$GITHUB_PATH"
       - name: Real tools against an inspected connection
