@@ -1,0 +1,88 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"      # weekly, to notice when a new tool version changes its settings
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.14"]
+        include:
+          - {os: ubuntu-22.04, python: "3.8"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest -v tests.test_unit
+
+  tools:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            require: openssl,ruby,go,svn,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,gcloud,hg,keytool,java,mvn,gradle,oci,heroku
+          - os: macos-latest
+            require: openssl,ruby,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,hg,keytool,java,mvn,gradle
+          - os: windows-latest
+            require: openssl,ruby,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,hg,keytool,java,mvn,gradle
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      NS_TEST_SYSTEM: "1"
+      NS_TEST_REQUIRE: ${{ matrix.require }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install the tools the runner image lacks
+        run: |
+          pip install requests mercurial
+          npm install --global pnpm
+          npm install --prefix "$RUNNER_TEMP/yarn1" yarn@1
+          npm install --prefix "$RUNNER_TEMP/yarn-berry" @yarnpkg/cli-dist
+          echo "NS_TEST_YARN1=$RUNNER_TEMP/yarn1/node_modules/.bin" >> "$GITHUB_ENV"
+          echo "NS_TEST_YARN_BERRY=$RUNNER_TEMP/yarn-berry/node_modules/.bin" >> "$GITHUB_ENV"
+          [ -z "$CONDA" ] || echo "$CONDA/condabin" >> "$GITHUB_PATH"
+      - name: Install the Linux-only extras
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q subversion
+          npm install --global heroku
+          pip install oci-cli
+      - name: Install the macOS-only extras
+        if: runner.os == 'macOS'
+        run: brew install composer maven gradle
+      - name: Real tools against an inspected connection
+        run: python -m unittest -v tests.test_tools
+      - name: Machine-wide changes (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: sudo --preserve-env=NS_TEST_SYSTEM env "PATH=$PATH" "$(which python)" -m unittest -v tests.test_system tests.test_unit.Scripts
+      - name: Machine-wide changes (Windows)
+        if: runner.os == 'Windows'
+        run: python -m unittest -v tests.test_system
