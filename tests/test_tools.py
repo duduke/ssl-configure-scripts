@@ -80,9 +80,9 @@ class RealTools(unittest.TestCase):
         found = {}
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
             for tool in c.TOOLS:
-                if tool.get("var"):
+                for var in [tool["var"]] + list(tool.get("windows_env", {})) if tool.get("var") else []:
                     try:
-                        found[tool["var"]] = winreg.QueryValueEx(key, tool["var"])[0]
+                        found[var] = winreg.QueryValueEx(key, var)[0]
                     except OSError:
                         pass
         return found
@@ -121,13 +121,15 @@ class RealTools(unittest.TestCase):
     def test_openssl(self):
         self.need("openssl")
         self.check(["openssl", "s_client", "-quiet", "-verify_return_error", "-connect", self.server.url[8:]],
-                   entry("OpenSSL"), stdin="GET /openssl HTTP/1.0\r\n\r\n")
+                   entry("OpenSSL"), stdin="GET /openssl HTTP/1.0\n\n")
 
     def test_ruby(self):
         self.need("ruby")
         self.check(["ruby", "-rnet/http", "-e", "Net::HTTP.get(URI(ARGV[0]))", self.server.url + "/ruby"], entry("OpenSSL"))
 
     def test_go(self):
+        if WINDOWS or MACOS:
+            self.skipTest("Go reads only the OS store on this system; see test_system.py")
         self.need("go")
         self.check(["go", "list", "-m", "-versions", "example.com/x"], entry("OpenSSL"),
                    env=dict(GOPROXY=self.server.url, GONOSUMDB="*", GOFLAGS="-mod=mod", GOTOOLCHAIN="local"))
@@ -150,7 +152,10 @@ class RealTools(unittest.TestCase):
     # ---- other environment variables
     def test_git(self):
         self.need("git")
-        self.check(["git", "ls-remote", self.server.url + "/repo.git"], "Git")
+        self.check(["git", "ls-remote", self.server.url + "/repo.git"], "Git",
+                   # Git for Windows may default to schannel, which reads the Windows store; see test_system.py
+                   env=dict(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.sslBackend", GIT_CONFIG_VALUE_0="openssl")
+                   if WINDOWS else None)
 
     def test_python_requests(self):
         python = os.environ.get("NS_TEST_PYTHON", sys.executable)
@@ -204,7 +209,7 @@ class RealTools(unittest.TestCase):
 
     def test_pnpm(self):
         self.need("pnpm")
-        self.check(["pnpm", "view", "zz", "--registry", self.server.url + "/", "--fetch-retries", "0"], entry("npm"),
+        self.check(["pnpm", "view", "zz", "--registry", self.server.url + "/"], entry("npm"),
                    env=dict(npm_config_fetch_retries="0"))
 
     def test_yarn_classic(self):

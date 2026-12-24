@@ -14,6 +14,7 @@ Each tool entry describes:
                depends  -> covered by another tool's configuration
   platforms: which OSes the entry applies to (win / mac / linux)
   scope    : "machine" for steps that change the whole machine; everything else belongs to one user's account
+  windows_env: further variables an "env" entry needs on Windows
   system_env : variables set machine-wide instead, when Windows runs the script as SYSTEM
 
 Based on the "SSL Inspection - Development Tools / CLI Tools" Confluence article.
@@ -57,12 +58,13 @@ ALL = ("win", "mac", "linux")
 TOOLS = [
     # ---- environment-variable based tools ----
     dict(name="OpenSSL / Ruby / Go / GLab / svn / Fastlane", exes=["openssl", "ruby", "go", "glab", "svn", "fastlane"],
-         method="env", var="SSL_CERT_FILE", platforms=ALL),
+         method="env", var="SSL_CERT_FILE", platforms=ALL,
+         note="On Windows and macOS, Go programs (including GLab) ignore SSL_CERT_FILE and read only the OS store"),
     dict(name="cURL / Yum / pip (libcurl)", exes=["curl"], method="env", var="SSL_CERT_FILE", platforms=("mac", "linux"),
          note="Shares SSL_CERT_FILE with OpenSSL"),
     dict(name="cURL (Windows)", exes=["curl"], method="curlrc", platforms=("win",)),
     dict(name="Git", exes=["git"], method="env", var="GIT_SSL_CAINFO", platforms=ALL,
-         note="On Windows with Git > 2.14 you can instead run: git config --global http.sslbackend schannel"),
+         note="Git for Windows set to the schannel backend ignores this and reads the Windows store, where the Netskope client installs its certificate"),
     dict(name="Python Requests / Azure CLI / pip / oci-cli / OpenAI(py)", exes=["python", "python3", "pip", "pip3", "az", "oci"],
          method="env", var="REQUESTS_CA_BUNDLE", platforms=ALL,
          note="Python 3.13+ enables strict X.509 checks; an older tenant CA without Authority Key Identifier fails with 'Missing Authority Key Identifier' even with the bundle set"),
@@ -114,7 +116,8 @@ TOOLS = [
     # ---- special cases ----
     dict(name="WinGet", exes=["winget"], method="winget", platforms=("win",), needs_root=True, scope="machine"),
     dict(name="Cargo (Rust)", exes=["cargo"], method="env", var="CARGO_HTTP_CAINFO", platforms=ALL,
-         note="Uses CARGO_HTTP_CAINFO; also needs the Git setting"),
+         windows_env={"CARGO_HTTP_CHECK_REVOKE": "false"},
+         note="Uses CARGO_HTTP_CAINFO; also needs the Git setting. On Windows the revocation check is turned off, because it fails on inspection certificates that carry no revocation address"),
     dict(name="SwiftPM", exes=["swift", "xcodebuild"], method="manual", platforms=("mac",),
          note="Run: xcodebuild -resolvePackageDependencies -scmProvider system (Xcode < 12.5)"),
     # ---- manual / GUI ----
@@ -603,6 +606,9 @@ def _apply_tool(tool, bundle):
         return ("ok" if all(ok for ok, _ in results) else "fail"), "machine-wide " + ", ".join(tool["system_env"])
     if m == "env":
         ok, d = set_env(tool["var"], bundle)
+        for var, value in (tool.get("windows_env", {}) if OS == "win" else {}).items():
+            extra_ok, extra = set_env(var, value)
+            ok, d = ok and extra_ok, "%s; %s=%s %s" % (d, var, value, extra)
     elif m == "cmd":
         ok, d = run_cmd(tool["cmd"], bundle)
     elif m == "curlrc":

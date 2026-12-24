@@ -46,7 +46,7 @@ def read_pem(path):
     """The certificates in a PEM or DER file, as PEM text. Raises ValueError when there are none."""
     with open(path, "rb") as f:
         raw = f.read()
-    blocks = PEM_RE.findall(raw.decode("utf-8", errors="ignore"))
+    blocks = PEM_RE.findall(raw.decode("utf-8", errors="ignore").replace("\r\n", "\n"))
     try:
         if not blocks:
             blocks = [ssl.DER_cert_to_PEM_cert(raw)]

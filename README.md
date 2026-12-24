@@ -83,7 +83,11 @@ MDM agents run as root or SYSTEM, but most tools keep their settings in a person
 * **Java keytool** imports only the Netskope Intermediate and Root, as two separate aliases, never the whole bundle.
   After a tenant CA rotation, re-run the script: it replaces the old certificates.
 * **Linux OS store** also gets only those two certificates, as one file each.
-* **Git** uses `GIT_SSL_CAINFO` (a file), not `GIT_SSL_CAPATH` (a directory).
+* **Git** uses `GIT_SSL_CAINFO` (a file), not `GIT_SSL_CAPATH` (a directory). Git for Windows ignores it when set to the
+  `schannel` backend, and reads the Windows store instead, where the Netskope client installs its certificate.
+* **Go** programs read only the OS store on Windows and macOS, whatever `SSL_CERT_FILE` says.
+* **Cargo on Windows** also gets `CARGO_HTTP_CHECK_REVOKE=false`. Its revocation check fails on inspection certificates
+  that carry no revocation address, even when they are trusted.
 * **Python 3.13+**: an older tenant CA without an Authority Key Identifier fails strict verification even with the
   bundle set. Use a newer tenant CA or bypass the affected domains.
 * **Informational only (no automatic change):** NuGet on Linux/Mac (unconfirmed, OS store is the practical fix),

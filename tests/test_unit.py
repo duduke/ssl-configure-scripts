@@ -51,7 +51,7 @@ class Base(unittest.TestCase):
 
 class Certificates(Base):
     def test_reads_pem_and_ignores_surrounding_text(self):
-        path = write(os.path.join(self.home, "x.pem"), "subject=whatever\n" + read(self.pki.root) + "trailing")
+        path = write(os.path.join(self.home, "x.pem"), "subject=whatever\n" + read(self.pki.root) + "trailing", newline="\r\n")
         self.assertEqual(n.read_pem(path), read(self.pki.root))
 
     def test_converts_der(self):

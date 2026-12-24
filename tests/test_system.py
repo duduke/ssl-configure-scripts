@@ -2,6 +2,7 @@
 
 They run only with NS_TEST_SYSTEM=1, as root (macOS/Linux) or administrator (Windows). Use a throwaway machine."""
 import json, os, re, shutil, subprocess, sys, time, unittest
+from unittest import mock
 
 from tests.support import (InspectedServer, MACOS, Pki, SYSTEM_TESTS, WINDOWS, clean_env, copy_scripts, read, temp_dir,
                            write)
@@ -92,22 +93,30 @@ class LinuxStore(SystemTest):
 
 @unittest.skipUnless(WINDOWS, "Windows only")
 class WindowsMachine(SystemTest):
+    def trust_in_windows(self):
+        for store, path, name in (("Root", self.pki.root, "Test Root"), ("CA", self.pki.intermediate, "Test Intermediate")):
+            subprocess.run(["certutil", "-addstore", "-f", store, path], check=True, stdout=subprocess.DEVNULL)
+            self.addCleanup(subprocess.run, ["certutil", "-delstore", store, name], stdout=subprocess.DEVNULL)
+
     def test_curl_uses_the_windows_store(self):
         curl = os.path.join(os.environ["SystemRoot"], "System32", "curl.exe")
         fetch = [curl, "-sS", self.server.url + "/curl"]
         self.assertFalse(self.reaches_server(fetch))
-        for store, path in (("Root", self.pki.root), ("CA", self.pki.intermediate)):
-            subprocess.run(["certutil", "-addstore", "-f", store, path], check=True, stdout=subprocess.DEVNULL)
-            self.addCleanup(subprocess.run, ["certutil", "-delstore", store,
-                                             "Test Root" if store == "Root" else "Test Intermediate"],
-                            stdout=subprocess.DEVNULL)
-        old = os.environ.get("USERPROFILE")
-        os.environ["USERPROFILE"] = self.home
-        try:
+        self.trust_in_windows()
+        with mock.patch.dict(os.environ, USERPROFILE=self.home):
             self.assertTrue(c.write_curlrc()[0])
-        finally:
-            os.environ["USERPROFILE"] = old
         self.assertTrue(self.reaches_server(fetch, CURL_HOME=self.home), self.output)
+
+    def test_go_and_schannel_git_use_the_windows_store(self):
+        commands = [(["go", "list", "-m", "-versions", "example.com/x"],
+                     dict(GOPROXY=self.server.url, GONOSUMDB="*", GOFLAGS="-mod=mod", GOTOOLCHAIN="local")),
+                    (["git", "-c", "http.sslBackend=schannel", "ls-remote", self.server.url + "/repo.git"], {})]
+        for cmd, env in commands:
+            self.assertFalse(self.reaches_server(cmd, **env), cmd)
+        self.trust_in_windows()
+        for cmd, env in commands:
+            with self.subTest(cmd[0]):
+                self.assertTrue(self.reaches_server(cmd, **env), self.output)
 
     def test_deploy_as_system(self):
         names = ["Git", entry("npm"), entry("Yarn"), entry("Conda"), entry("gcloud"), entry("Composer"), entry("Mercurial")]

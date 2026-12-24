@@ -30,6 +30,7 @@ jobs:
       - run: python -m unittest -v tests.test_unit
 
   tools:
+    name: tools (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -81,8 +82,8 @@ jobs:
       - name: Real tools against an inspected connection
         run: python -m unittest -v tests.test_tools
       - name: Machine-wide changes (macOS, Linux)
-        if: runner.os != 'Windows'
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: sudo --preserve-env=NS_TEST_SYSTEM env "PATH=$PATH" "$(which python)" -m unittest -v tests.test_system tests.test_unit.Scripts
       - name: Machine-wide changes (Windows)
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: python -m unittest -v tests.test_system

@@ -156,8 +156,8 @@ def read(path):
         return f.read()
 
 
-def write(path, text):
+def write(path, text, newline=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline=newline) as f:
         f.write(text)
     return path
