@@ -1,5 +1,5 @@
 """Shared test helpers: a throwaway certificate chain, an "inspected" HTTPS server and an isolated home folder."""
-import http.server, os, re, shutil, socketserver, ssl, subprocess, sys, tempfile, threading
+import http.server, os, re, shutil, socket, socketserver, ssl, subprocess, sys, tempfile, threading
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
@@ -128,14 +128,21 @@ class InspectedServer:
         self.port = self.server.server_address[1]
         self.url = "https://127.0.0.1:%d" % self.port
         self.localhost = "https://localhost:%d" % self.port     # for tools that do not match IP addresses
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.servers = [self.server]
+        try:        # some tools try only the first address of "localhost", which may be the IPv6 one
+            self.servers.append(type("Server6", (Server,), {"address_family": socket.AF_INET6})(("::1", self.port), Handler))
+        except OSError:
+            pass
+        for server in self.servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def reset(self):
         self.attempts, self.requests = 0, []
 
     def close(self):
-        self.server.shutdown()
-        self.server.server_close()
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
 
 
 def copy_scripts(folder):

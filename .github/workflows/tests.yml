@@ -38,9 +38,9 @@ jobs:
           - os: ubuntu-latest
             require: openssl,ruby,go,svn,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,gcloud,hg,keytool,java,mvn,gradle,oci,heroku
           - os: macos-latest
-            require: openssl,ruby,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,hg,keytool,java,mvn,gradle
+            require: openssl,ruby,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,hg,keytool,java,mvn,gradle
           - os: windows-latest
-            require: openssl,ruby,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,hg,keytool,java,mvn,gradle
+            require: openssl,ruby,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,hg,keytool,java,mvn,gradle
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -69,7 +69,13 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/yarn-berry" @yarnpkg/cli-dist
           echo "NS_TEST_YARN1=$RUNNER_TEMP/yarn1/node_modules/.bin" >> "$GITHUB_ENV"
           echo "NS_TEST_YARN_BERRY=$RUNNER_TEMP/yarn-berry/node_modules/.bin" >> "$GITHUB_ENV"
-          [ -z "$CONDA" ] || echo "$CONDA/condabin" >> "$GITHUB_PATH"
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "$CONDA/condabin" >> "$GITHUB_PATH"
+          else
+            curl -fsSL -o "$RUNNER_TEMP/miniforge.sh" "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh"
+            bash "$RUNNER_TEMP/miniforge.sh" -b -p "$RUNNER_TEMP/miniforge"
+            echo "$RUNNER_TEMP/miniforge/condabin" >> "$GITHUB_PATH"
+          fi
       - name: Install the Linux-only extras
         if: runner.os == 'Linux'
         run: |
