@@ -8,6 +8,7 @@ from tests.support import (InspectedServer, MACOS, Pki, SYSTEM_TESTS, WINDOWS, c
                            write)
 from tests.test_tools import NODE_FETCH, entry
 import ns_tools_common as c
+import ns_tools_manage as m
 
 
 class SystemTest(unittest.TestCase):
@@ -61,6 +62,11 @@ class DeployAsRoot(SystemTest):
             self.assertEqual(os.stat(path).st_uid, account.pw_uid)
         for path in root_files:
             self.assertFalse(os.path.exists(path), path)
+        r = subprocess.run([sys.executable, os.path.join(folder, "ns_deploy_tools.py"), "--uninstall", "--user", user], env=env)
+        self.assertEqual(r.returncode, 0, read(os.path.join(folder, "ns_tools.log")))
+        self.assertNotIn("GIT_SSL_CAINFO", c.read_text(profile))
+        self.assertNotIn("cacerts", c.read_text(hgrc))
+        self.assertFalse(os.path.exists(os.path.join(account.pw_dir, ".netskope-dev-tools.json")))
 
 
 @unittest.skipIf(WINDOWS or MACOS, "Linux only")
@@ -80,6 +86,8 @@ class LinuxStore(SystemTest):
             node = ["node", "-e", NODE_FETCH, self.server.url + "/node"]
             self.assertFalse(self.reaches_server(node))
             self.assertTrue(self.reaches_server(node, NODE_USE_SYSTEM_CA="1"), self.output)
+        self.assertEqual([step.run()[1] for step in m._undo_linux_store()], ["undone"])
+        self.assertFalse(self.reaches_server(fetch), self.output)
 
     def remove(self):
         for folder in ("/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors"):
@@ -128,6 +136,24 @@ class WindowsMachine(SystemTest):
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
         self.assertTrue(re.search(r"BypassCertificatePinningForMicrosoftStore\s+Enabled", info)
                         or "EnableBypassCertificatePinningForMicrosoftStore" in policy, info + policy)
+        before = c.load_state()["winget"]
+        rows = [step.run() for step in m._undo_winget()]
+        self.assertEqual([row[1] for row in rows], ["undone"], rows)
+        self.assertEqual((bool(c.winget_setting()), c.winget_policy()), (bool(before["enabled"]), before["policy"]))
+
+    def test_uninstall_restores_an_earlier_user_variable(self):
+        import winreg
+        name, earlier = "GIT_SSL_CAINFO", (r"%USERPROFILE%\company.pem", winreg.REG_EXPAND_SZ)
+        self.assertIsNone(c.windows_env(name, False))
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, name, 0, earlier[1], earlier[0])
+        self.addCleanup(subprocess.run, ["reg", "delete", r"HKCU\Environment", "/v", name, "/f"], stdout=subprocess.DEVNULL)
+        with mock.patch.dict(os.environ, USERPROFILE=self.home):
+            for _ in range(2):
+                self.assertTrue(c.set_env(name, self.pki.bundle)[0])
+            rows = [step.run() for step in m._undo_windows_env()]
+        self.assertEqual([row[1] for row in rows], ["undone"], rows)
+        self.assertEqual(c.windows_env(name, False), earlier)
 
     def test_deploy_as_system(self):
         names = ["Git", entry("npm"), entry("Yarn"), entry("Conda"), entry("gcloud"), entry("Composer"), entry("Mercurial")]
@@ -143,22 +169,32 @@ class WindowsMachine(SystemTest):
         for var in expected:
             self.addCleanup(subprocess.run, ["reg", "delete", key, "/v", var, "/f"], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
-        job = write(os.path.join(folder, "job.cmd"), '@"%s" "%s" --user %s\n@>"%s" echo %%errorlevel%%\n' % (
-            sys.executable, os.path.join(folder, "ns_deploy_tools.py"), os.environ["USERNAME"], os.path.join(folder, "exit.txt")))
-        subprocess.run(["schtasks", "/create", "/tn", "nstest", "/tr", job, "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(subprocess.run, ["schtasks", "/delete", "/tn", "nstest", "/f"], stdout=subprocess.DEVNULL)
-        subprocess.run(["schtasks", "/run", "/tn", "nstest"], check=True, stdout=subprocess.DEVNULL)
-        done, deadline = os.path.join(folder, "exit.txt"), time.time() + 180
-        while not (os.path.exists(done) and read(done).strip()) and time.time() < deadline:
-            time.sleep(1)
-        self.assertTrue(os.path.exists(done), "the SYSTEM task did not finish")
-        log = read(os.path.join(folder, "ns_tools.log"))
-        self.assertEqual(read(done).strip(), "0", log)
+        self.assertEqual(self.run_as_system(folder), "0", read(os.path.join(folder, "ns_tools.log")))
         machine = subprocess.run(["reg", "query", key], stdout=subprocess.PIPE, text=True).stdout
         for var in expected:
             self.assertRegex(machine, r"(?i)\b%s\s+REG_\w+\s+.*netskope-cert-bundle\.pem" % re.escape(var))
         self.assertIn("cacerts", read(hgrc))
+        self.assertEqual(self.run_as_system(folder, "--uninstall"), "0", read(os.path.join(folder, "ns_tools.log")))
+        machine = subprocess.run(["reg", "query", key], stdout=subprocess.PIPE, text=True).stdout
+        self.assertNotIn("netskope-cert-bundle.pem", machine)
+        self.assertFalse(os.path.exists(hgrc))
+
+    def run_as_system(self, folder, *args):
+        """Run the deploy script as SYSTEM, the way MDM agents do. Returns its exit code as text."""
+        done = os.path.join(folder, "exit.txt")
+        if os.path.exists(done):
+            os.unlink(done)
+        job = write(os.path.join(folder, "job.cmd"), '@"%s" "%s" --user %s %s\n@>"%s" echo %%errorlevel%%\n' % (
+            sys.executable, os.path.join(folder, "ns_deploy_tools.py"), os.environ["USERNAME"], " ".join(args), done))
+        subprocess.run(["schtasks", "/create", "/tn", "nstest", "/tr", job, "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(subprocess.run, ["schtasks", "/delete", "/tn", "nstest", "/f"], stdout=subprocess.DEVNULL)
+        subprocess.run(["schtasks", "/run", "/tn", "nstest"], check=True, stdout=subprocess.DEVNULL)
+        deadline = time.time() + 180
+        while not (os.path.exists(done) and read(done).strip()) and time.time() < deadline:
+            time.sleep(1)
+        self.assertTrue(os.path.exists(done), "the SYSTEM task did not finish")
+        return read(done).strip()
 
 
 if __name__ == "__main__":
