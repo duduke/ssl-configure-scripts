@@ -75,10 +75,15 @@ How to read the tables: ✅ means instructions exist for that operating system, 
 
 ## Configure scripts
 
-A set of Python scripts detects the tools listed below on a machine and configures them to trust the Netskope certificate bundle. They run on Windows, macOS and Linux (Python 3.8+, standard library only). Download them from GitHub: [GitHub - duduke/ssl-configure-scripts](https://github.com/duduke/ssl-configure-scripts)
+A set of Python scripts detects the tools below on a machine and configures most of them to trust the Netskope certificate bundle. They run on Windows, macOS and Linux (Python 3.8+, standard library only). Download them from GitHub: [GitHub - duduke/ssl-configure-scripts](https://github.com/duduke/ssl-configure-scripts)
 
 - `ns_configure_tools.py` - interactive. Gets the certificate bundle, detects the tools on the machine, configures the ones you select and saves your selection to `ns_tools_config.json`. The bundle is built from the Root and Intermediate certificates you downloaded, or downloaded with an API v2 token (see the README for details and the required token permission).
 - `ns_deploy_tools.py` - unattended, for MDM. No prompts, no scanning and no downloads: it replays the saved selection with a ready bundle.
+- Both accept `--verify`, which checks that the tools connect through the inspection, and `--uninstall`, which removes the settings again.
+
+The scripts also configure these desktop applications: the JetBrains IDEs, Android Studio (including its Gradle builds), Azure Storage Explorer, Sourcetree on Mac, the Snowflake ODBC driver 3.x on Windows and Linux, and Arduino IDE 1.x on Windows. The applications don't have to be configured by hand then, but restart them afterwards.
+
+The scripts do not configure `kubectl` and Cursor. Use the instructions below for those. GitHub Copilot and Visual Studio Code read the operating system certificate store, so they have no setting of their own to change. Maven and Gradle are covered by importing the certificates into the Java keystore, which the scripts do.
 
 **NOTE:** The scripts are tested automatically on Linux, macOS and Windows. The README lists the tools that the tests do not cover, so try the scripts on a test machine before a wide deployment.
 
