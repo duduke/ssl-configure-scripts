@@ -319,7 +319,7 @@ class BundleFolder(Base):
         for pki in (self.pki, self.rotated):
             self.assertEqual(self.install(pki.bundle), self.usual)
             self.assertEqual(read(self.usual), read(pki.bundle))
-        self.assertEqual(self.locked, [self.machine] * 2)
+        self.assertEqual(self.locked, [self.machine, self.usual] * 2)
         self.assertEqual(sorted(os.listdir(self.machine)), sorted([c.BUNDLE_NAME, c.BUNDLE_RECORD]))
 
     def test_others_use_their_home_folder(self):

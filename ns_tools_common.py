@@ -346,6 +346,8 @@ def install_bundle(src):
             data = f.read()
         dest = _bundle_target(dest_dir)
         _write_new(dest, data)
+        if shared:
+            _admin_only(dest)              # on Windows a new file can belong to the person instead of to Administrators
         if os.path.basename(dest) == BUNDLE_NAME:
             _write_new(os.path.join(dest_dir, BUNDLE_RECORD), json.dumps(dict(sha256=_checksum(dest))).encode())
         return dest
