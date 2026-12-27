@@ -24,7 +24,8 @@ To configure a tool by hand, or to read about one that the scripts can't configu
 | cURL, Git, Mercurial | tested | tested | tested | yes |
 | Python Requests, pip, Azure CLI, OpenAI for Python | tested | tested | tested | yes |
 | Oracle Cloud CLI | tested | tested | tested | no |
-| AWS CLI, Boto3 | tested | tested | tested | AWS CLI |
+| AWS CLI | tested | tested | tested | yes |
+| Boto3 | configured | configured | configured | no |
 | Node.js, npm, pnpm, Yarn 1 and 2+ | tested | tested | tested | yes |
 | Heroku CLI | tested | tested | tested | no |
 | Composer, Conda, Cargo | tested | tested | tested | yes |

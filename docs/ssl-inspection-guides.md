@@ -71,7 +71,26 @@ Any ideas, suggestions and general questions are highly appreciated.
     - [GitHub Copilot](#github-copilot)
     - [Arduino IDE](#arduino-ide)
 
-How to read the tables: ✅ means instructions exist for that operating system, N/A means the tool does not exist or does not apply there, ❌ means there is no workable method. A check mark in a **Verified?** column means the instructions were tested on that operating system.
+How to read the tables: ✅ means instructions exist for that operating system, N/A means the tool does not exist or does not apply there, ❌ means there is no workable method. The **Verified?** columns show where the settings were tested successfully:
+
+- ✅ tested on that operating system behind Netskope, by hand or with the [configure scripts](#configure-scripts).
+- 🧪 tested only in the scripts' automated tests on GitHub. The real tool refuses a connection that is inspected with a test certificate, and accepts it with the setting from this guide. Netskope itself is not involved.
+- ⚙️ tested behind Netskope with the configure scripts only, which use a different method than the manual steps in this guide. The manual steps were not tested.
+- Empty: not tested, or not tested successfully.
+
+Some marks cover only part of a tool:
+
+- **Git** on Windows: with `GIT_SSL_CAINFO` behind Netskope, and with `schannel` in the automated tests.
+- **golang** on Windows: through the operating system certificate store.
+- **Yarn** on Linux: version 1.x behind Netskope, and version 2+ in the automated tests.
+- **SwiftPM**: with a current Swift version, through the Git setting. The `xcodebuild` command for old Xcode versions was not tested.
+- **mvn** and **Gradle**: with the certificates imported by `keytool`. The Maven options that use the operating system store were not tested.
+- **OpenAI API**: the Python library.
+- **Snowflake ODBC**: driver 3.4.1.
+- **Docker** on Linux: pulling images. Certificates inside images and containers were not tested.
+- **Android Studio** on Windows: Gradle on the command line with Android Studio's own Java, not a project sync inside the application.
+- **JetBrains Suite**: PyCharm.
+- **Arduino IDE**: version 1.8.19.
 
 ## Configure scripts
 
@@ -319,10 +338,10 @@ Git and the other version control clients.
 
 | Name | MacOS | Windows | Linux | MacOS Verified? | Linux Verified? | Windows Verified? | Dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [GitHub - “git”](#git) | ✅ | ✅ | ✅ | ✅ |  |  |  |
-| [GitLab cli](#gitlab-cli-glab) | ✅ | ✅ | ✅ | ✅ |  |  | [**golang**](#golang) |
-| [Subversion - svn](#subversion-svn) | ✅ | ✅ | ✅ | ✅ |  |  | [**OpenSSL**](#openssl) |
-| [Mercurial - hg](#mercurial-hg) | ✅ | ✅ | ✅ | ✅ |  |  | Its own `web.cacerts` setting |
+| [GitHub - “git”](#git) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
+| [GitLab cli](#gitlab-cli-glab) | ✅ | ✅ | ✅ |  |  |  | [**golang**](#golang) |
+| [Subversion - svn](#subversion-svn) | ✅ | ✅ | ✅ | ✅ | ✅ | 🧪 | [**OpenSSL**](#openssl) |
+| [Mercurial - hg](#mercurial-hg) | ✅ | ✅ | ✅ | ✅ | ✅ | 🧪 | Its own `web.cacerts` setting |
 | [Sourcetree](#sourcetree) | ✅ | ✅ | N/A |  |  |  | [**Git**](#git), [**Mercurial**](#mercurial-hg) |
 
 ### Git
@@ -449,22 +468,22 @@ Language runtimes and the tools that download dependencies for them.
 | Name | MacOS | Windows | Linux | MacOS Verified? | Linux Verified? | Windows Verified? | Dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Python (REQUESTS)](#python-requests) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
-| [Python pip](#python-pip) | ✅ | ✅ | ✅ | ✅ | ✅ |  | [**REQUESTS**](#python-requests) |
-| [Conda](#conda) | ✅ | ✅ | ✅ |  |  |  |  |
-| [NodeJS](#nodejs) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |
-| [NPM](#npm) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |
-| [Yarn](#yarn) | ✅ | ✅ | ✅ |  |  |  |  |
-| [PNPM](#pnpm) | ✅ | ✅ | ✅ |  |  | ✅ | [**NodeJS**](#nodejs), [**NPM**](#npm) |
+| [Python pip](#python-pip) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | [**REQUESTS**](#python-requests) |
+| [Conda](#conda) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 |  |
+| [NodeJS](#nodejs) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
+| [NPM](#npm) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
+| [Yarn](#yarn) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 |  |
+| [PNPM](#pnpm) | ✅ | ✅ | ✅ | 🧪 | ✅ | ✅ | [**NodeJS**](#nodejs), [**NPM**](#npm) |
 | [Volta](#volta) | ✅ | ✅ | ✅ |  |  | ✅ | [**NodeJS**](#nodejs) (`NODE_EXTRA_CA_CERTS`) |
-| [Ruby](#ruby) | ✅ | ✅ | ✅ |  |  |  | [**OpenSSL**](#openssl) |
-| [golang](#golang) | ✅ | ✅ | ✅ |  |  |  | [**OpenSSL**](#openssl) variable, or the OS certificate store (see the section) |
-| [Cargo](#cargo) | ✅ | ✅ | ✅ |  |  |  | [**cURL/libcURL**](#curl), [**libgit**](#git) |
-| [SwiftPM](#swiftpm) | ✅ | N/A | N/A |  |  |  |  |
-| [Composer](#composer) | ✅ | ✅ | ✅ |  |  |  |  |
-| [NuGet](#nuget) | ✅ | ✅ | ✅ |  |  | ✅ | [**OpenSSL**](#openssl) (Linux: see the section) |
-| [JAVA Jar](#java-jar) | ✅ | ✅ | ✅ |  |  |  |  |
-| [mvn](#maven-mvn) | ✅ | ✅ | ✅ |  |  |  |  |
-| [Gradle](#gradle) | ✅ | ✅ | ✅ |  |  |  | [**JAVA Jar**](#java-jar), [**Android Studio**](#android-studio) |
+| [Ruby](#ruby) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 | [**OpenSSL**](#openssl) |
+| [golang](#golang) | ✅ | ✅ | ✅ |  | ✅ | 🧪 | [**OpenSSL**](#openssl) variable, or the OS certificate store (see the section) |
+| [Cargo](#cargo) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 | [**cURL/libcURL**](#curl), [**libgit**](#git) |
+| [SwiftPM](#swiftpm) | ✅ | N/A | N/A | 🧪 |  |  |  |
+| [Composer](#composer) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 |  |
+| [NuGet](#nuget) | ✅ | ✅ | ✅ |  | ✅ | ✅ | [**OpenSSL**](#openssl) (Linux: see the section) |
+| [JAVA Jar](#java-jar) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 |  |
+| [mvn](#maven-mvn) | ✅ | ✅ | ✅ | 🧪 | 🧪 | 🧪 |  |
+| [Gradle](#gradle) | ✅ | ✅ | ✅ | 🧪 | 🧪 | 🧪 | [**JAVA Jar**](#java-jar), [**Android Studio**](#android-studio) |
 | [Fastlane](#fastlane) | ✅ | ✅ | ✅ |  |  |  | [**OpenSSL**](#openssl) |
 
 ### Python Requests
@@ -685,12 +704,25 @@ Reference: <https://pkg.go.dev/crypto/x509#NewCertPool>
 
 Cargo is the [Rust](https://www.rust-lang.org/) [*package manager*](https://doc.rust-lang.org/cargo/appendix/glossary.html#package-manager). Cargo downloads your Rust [package](https://doc.rust-lang.org/cargo/appendix/glossary.html#package)’s dependencies, compiles your packages, makes distributable packages, and uploads them to [crates.io](https://crates.io/), the Rust community’s [*package registry*](https://doc.rust-lang.org/cargo/appendix/glossary.html#package-registry).
 
-**Cargo** relies on [**libcurl**](#curl) and [**libgit**](#git), both need to be set. Cargo reads the `SSL_CERT_FILE` variable from the [**OpenSSL**](#openssl) section.
+**Cargo** relies on [**libcurl**](#curl) and [**libgit**](#git), both need to be set. For libcurl, Cargo has its own variable, `CARGO_HTTP_CAINFO`. For libgit, follow the [**Git**](#git) instructions.
 
 - **Windows**: also turn off Cargo's certificate revocation check. It fails on inspection certificates that carry no revocation address, even when they are trusted:
 
 ```none
+setx CARGO_HTTP_CAINFO C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
 setx CARGO_HTTP_CHECK_REVOKE false
+```
+
+- **Mac**:
+
+```bash
+export CARGO_HTTP_CAINFO=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+```
+
+- **Linux**:
+
+```bash
+export CARGO_HTTP_CAINFO=/opt/netskope/netskope-cert-bundle.pem
 ```
 
 Reference: <https://github.com/rust-lang/cargo>
@@ -889,20 +921,20 @@ Cloud provider CLIs, SDKs, drivers and container tooling.
 
 | Name | MacOS | Windows | Linux | MacOS Verified? | Linux Verified? | Windows Verified? | Dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [AWSCli](#aws-cli) | ✅ | ✅ | ✅ | ✅ |  | ✅ |  |
+| [AWSCli](#aws-cli) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
 | [Boto v3](#boto-v3) | ✅ | ✅ | ✅ |  |  |  | [**awscli**](#aws-cli) |
-| [gcloud CLI](#google-cloud-cli-gcloud) | ✅ | ✅ | ✅ |  |  |  |  |
-| [Azure azcli](#azure-cli-azcli) | ✅ | ✅ | ✅ |  |  | ✅ | [**REQUESTS**](#python-requests) |
-| [AzureStorageExplorer](#azurestorageexplorer) | ✅ | ✅ | ✅ |  |  |  |  |
-| [oci-cli](#oracle-cloud-cli-oci) | ✅ | ✅ | ✅ | ✅ |  |  | [**REQUESTS**](#python-requests) |
-| [heroku-cli](#heroku-cli) | ✅ | ✅ | ✅ | ✅ |  |  | [**NodeJS**](#nodejs) |
+| [gcloud CLI](#google-cloud-cli-gcloud) | ✅ | ✅ | ✅ |  | ✅ | 🧪 |  |
+| [Azure azcli](#azure-cli-azcli) | ✅ | ✅ | ✅ | 🧪 | 🧪 | ✅ | [**REQUESTS**](#python-requests) |
+| [AzureStorageExplorer](#azurestorageexplorer) | ✅ | ✅ | ✅ |  | ⚙️ | ⚙️ |  |
+| [oci-cli](#oracle-cloud-cli-oci) | ✅ | ✅ | ✅ | ✅ | 🧪 | 🧪 | [**REQUESTS**](#python-requests) |
+| [heroku-cli](#heroku-cli) | ✅ | ✅ | ✅ | ✅ | 🧪 | 🧪 | [**NodeJS**](#nodejs) |
 | [Salesforce SFDX CLI](#salesforce-sfdx-cli) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs) |
 | [Amplify CLI](#amplify-cli) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs) |
 | [Shopify CLI](#shopify-cli) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs), [**NPM**](#npm) |
-| [Snowflake ODBC](#snowflake-odbc-driver) | ✅ | ✅ | ✅ |  |  |  |  |
-| [OpenAI API](#openai-api) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs), [**OpenSSL**](#openssl) variable (Python) |
+| [Snowflake ODBC](#snowflake-odbc-driver) | ✅ | ✅ | ✅ |  | 🧪 | 🧪 |  |
+| [OpenAI API](#openai-api) | ✅ | ✅ | ✅ | 🧪 | ✅ | ✅ | [**NodeJS**](#nodejs), [**OpenSSL**](#openssl) variable (Python) |
 | [Kubernetes](#kubernetes) | ❌ | ❌ | ❌ |  |  |  |  |
-| [Docker](#docker) | ✅ | ✅ | ✅ |  |  |  |  |
+| [Docker](#docker) | ✅ | ✅ | ✅ |  | ✅ |  |  |
 
 ### AWS CLI
 
@@ -1139,11 +1171,11 @@ Development environments and the assistants that run inside them.
 | Name | MacOS | Windows | Linux | MacOS Verified? | Linux Verified? | Windows Verified? | Dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Visual Studio Code](#visual-studio-code) | ✅ | ✅ | ✅ |  |  | ✅ | [**git**](#git) |
-| [JetBrains Suite](#jetbrains-application-suites) | ✅ | ✅ | ✅ |  |  |  |  |
-| [Android Studio](#android-studio) | ✅ | ✅ | ✅ |  |  |  |  |
+| [JetBrains Suite](#jetbrains-application-suites) | ✅ | ✅ | ✅ |  | ⚙️ |  |  |
+| [Android Studio](#android-studio) | ✅ | ✅ | ✅ |  |  | ⚙️ |  |
 | [Cursor](#cursor) | ✅ | ✅ | ✅ | ✅ |  |  | [**NodeJS**](#nodejs) |
 | [GitHub Copilot](#github-copilot) | ✅ | ✅ | ✅ |  |  |  |  |
-| [Arduino IDE](#arduino-ide) |  | ✅ |  |  |  |  |  |
+| [Arduino IDE](#arduino-ide) |  | ✅ |  |  |  | 🧪 |  |
 
 ### Visual Studio Code
 
