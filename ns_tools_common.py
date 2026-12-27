@@ -148,7 +148,7 @@ TOOLS = [
     dict(name="Arduino IDE 1.x", old_names=["Arduino IDE"], exes=[], find="arduino_folders", method="arduino", platforms=("win",),
          needs_root=True, scope="machine", note="Makes the IDE use the Windows store. No documented method exists for IDE 2.x"),
     dict(name="Snowflake ODBC", exes=[], find="snowflake_settings", method="snowflake", platforms=("win", "linux"), needs_root=True,
-         scope="machine", note="Driver 3.x"),
+         scope="machine", note="Driver 3.x. Version 4 reads the OS store"),
     # ---- manual / GUI ----
     dict(name="Kubernetes (kubectl)", exes=["kubectl"], method="manual", platforms=ALL,
          note="No clean fix. Use --insecure-skip-tls-verify or a Certificate Pinned App + steering exception"),
@@ -1079,7 +1079,7 @@ def gradle_configure(bundle):
     public = split_pem(bundle)[2:]
     write_java_store(store, netskope_certs(bundle) + [("public-%d" % i, pem) for i, pem in enumerate(public)])
     remember("gradle:" + path, None, store)
-    # Java reads this file as Latin-1 with \\uXXXX for everything else, and treats a backslash as an escape
+    # Java reads this file as Latin-1 with \uXXXX for everything else, and treats a backslash as an escape
     value = "".join(ch if ord(ch) < 128 else "\\u%04x" % ord(ch) for ch in store.replace("\\", "/"))
     write_text(path, own + marked_block(["systemProp.javax.net.ssl.trustStore=" + value,
                                          "systemProp.javax.net.ssl.trustStorePassword=changeit",
@@ -1147,7 +1147,7 @@ def snowflake_registry(key):
 
 
 def snowflake_settings():
-    """The registry keys or files with the settings of Snowflake's ODBC driver 3.x. Version 4 has no such setting."""
+    """The registry keys or files with the settings of Snowflake's ODBC driver 3.x. Version 4 reads the OS store."""
     if OS == "win":
         return [key for key in SNOWFLAKE_KEYS if snowflake_registry(key)]
     return [path for path in SNOWFLAKE_FILES if os.path.exists(path)]

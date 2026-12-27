@@ -148,7 +148,7 @@ For `--verify` and `--uninstall` through MDM, also ship `ns_tools_manage.py`.
 * **Azure Storage Explorer** gets the two certificates in its `certs` folder, as its own import menu does.
 * **Sourcetree on macOS** does not see the shell's variables, so Git's `http.sslCAInfo` is set in `~/.gitconfig`.
 * **Snowflake ODBC 3.x** (Windows and Linux) gets `CABundleFile`, in the registry or in `simba.snowflake.ini`. Version 4
-  has no such setting.
+  has no such setting: on Linux it reads the OS store and `SSL_CERT_FILE`. It is untested on Windows.
 * **Arduino IDE 1.x** on Windows is switched to the Windows store in `arduino.l4j.ini`. No method is known for 2.x.
 * Restart these applications afterwards.
 * **Not automated:** kubectl (each cluster's file names the only certificate it accepts, and is written again with every

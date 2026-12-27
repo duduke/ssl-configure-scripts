@@ -359,7 +359,7 @@ CERT_ERROR = re.compile(
     r"certificate[ _]verify[ _]failed|unable to get (local )?issuer|self[- _]signed certificate|SELF_SIGNED_CERT"
     r"|UNABLE_TO_(GET_ISSUER|VERIFY_LEAF)|\bx509:|PKIX path|UNTRUSTED_ROOT|issuer is not trusted|unknown authority"
     r"|SSL certificate problem|SSL peer certificate|certificate error|certificate verification failed|SSL validation failed"
-    r"|SSLCertVerificationError|revocation|CERT_TRUST|certificate chain|unknown issuer|invalid peer certificate", re.I)
+    r"|SSLCertVerificationError|revocation|CERT_TRUST|certificate chain|unknown issuer|invalid peer certificate|certificate is not trusted", re.I)
 NETWORK_ERROR = re.compile(
     r"could ?n[o']t resolve|cannot resolve|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|no such host"
     r"|name or service not known|temporary failure in name|getaddrinfo|connection refused|connection reset|unreachable"

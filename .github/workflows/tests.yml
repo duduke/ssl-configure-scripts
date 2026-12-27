@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [main, claude/project-thread-i4m5rt]
+    branches: [main]
   pull_request:
   workflow_dispatch:
   schedule:

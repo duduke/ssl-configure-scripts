@@ -513,6 +513,7 @@ class Verify(Base):
         cases = [(0, "all good", "ok"), (0, "error unable to get local issuer certificate", "fail"),
                  (1, "curl: (60) SSL certificate problem: self-signed certificate in certificate chain", "fail"),
                  (1, "tls: failed to verify certificate: x509: certificate signed by unknown authority", "fail"),
+                 (1, "httpcore2.ConnectError: ('\u201cX\u201d certificate is not trusted',)", "fail"),
                  (1, "getaddrinfo ENOTFOUND example.com", "unknown"), (1, "ProxyError: Tunnel failed: 403 Forbidden", "unknown"),
                  (1, "HTTP 403 Forbidden", "ok"), (1, "something else", "unknown"), (1, "", "unknown")]
         for code, output, expected in cases:
