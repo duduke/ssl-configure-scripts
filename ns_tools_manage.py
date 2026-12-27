@@ -304,6 +304,7 @@ def _git_control(cmd, public_only, folder):
 
 # label, entry : the TOOLS entry it belongs to (start of its name)
 # cmd          : "{url}" is replaced by `url`, "{host}" by its host:port and "{dir}" by a temporary folder
+# env          : extra environment variables, with the same replacements
 # more_urls    : tried in turn when Netskope does not inspect `url`
 # control      : makes the command trust only public certificates; if it still connects, the site is not inspected
 # user_file    : the setting is a file in the user's profile, which SYSTEM would look for in its own
@@ -334,9 +335,11 @@ CHECKS = [
          env=dict(CLOUDSDK_AUTH_DISABLE_CREDENTIALS="1", CLOUDSDK_CORE_DISABLE_PROMPTS="1"),
          reached=r"PERMISSION_DENIED|UNAUTHENTICATED|NOT_FOUND|does not have permission|HttpError|HTTPError|not found|40[134]"),
     # with a used cache, npm hides a refused certificate and answers from the cache, even with --prefer-online
-    dict(label="npm", entry="npm", cmd=["npm", "view", "npm", "version", "--fetch-retries=0", "--cache", "{dir}/cache"],
+    dict(label="npm", entry="npm", cmd=["npm", "view", "npm", "version", "--fetch-retries=0"], env=dict(npm_config_cache="{dir}/cache"),
          reached=r"\bE4\d\d\b"),
-    dict(label="pnpm", entry="npm", cmd=["pnpm", "view", "pnpm", "version", "--cache", "{dir}/cache"], env=dict(npm_config_fetch_retries="0"),
+    # older versions of pnpm pass this command on to npm
+    dict(label="pnpm", entry="npm", cmd=["pnpm", "view", "pnpm", "version"],
+         env=dict(npm_config_cache="{dir}/cache", npm_config_fetch_retries="0"),
          reached=r"\b40\d\b"),
     # "yarn info" hides the reason when a certificate is refused, so add a small package to the temporary folder
     dict(label="Yarn", entry="Yarn", cmd=["yarn", "add", "--ignore-scripts", "--non-interactive", "--no-lockfile",
@@ -435,7 +438,8 @@ def run_check(check, env, bundle=None):
                 cmd[0], " that SYSTEM can see (a user's own packages are hidden from it)" if c.is_windows_system() else "")
     if not cmd[0] or not c.find_exe(cmd[0]):
         return None
-    env = dict(env, **check.get("env", {}))
+    extra = check.get("env", {})                 # npm accepts its variables in any case, so NPM_CONFIG_CACHE must give way
+    env = dict({k: v for k, v in env.items() if k.lower() not in [name.lower() for name in extra]}, **extra)
     if check.get("user_file") and c.is_windows_system():
         if not c.has_user_profile():
             return check["label"], "skipped", "its setting is in a user's profile and nobody is logged in; pass --user NAME"
@@ -462,6 +466,7 @@ def _run_check(check, env, bundle):
         c.write_text(os.path.join(folder, "yarn.lock"), "")
         for old, new in (("{url}", url), ("{dir}", folder), ("{host}", "%s:%d" % (host.hostname, host.port or 443))):
             cmd = [arg.replace(old, new) for arg in cmd]
+            env = {name: value.replace(old, new) if name in check.get("env", {}) else value for name, value in env.items()}
         r = c.run(cmd, env=env, cwd=folder, timeout=90)
         status, detail = judge(r.returncode, r.stdout + "\n" + r.stderr, check.get("reached"))
         if status == "ok" and bundle and not _site_inspected(check, cmd, env, folder, bundle):

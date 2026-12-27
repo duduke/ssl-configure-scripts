@@ -210,10 +210,10 @@ class RealTools(unittest.TestCase):
                    verify="Python Requests")
 
     def test_pip(self):
-        self.need("pip")
-        self.check(["pip", "download", "--retries", "0", "--index-url", self.server.url + "/simple", "ns-test"],
+        self.need("pip")          # pip 25.1 on Python 3.14 crashes on an IP address
+        self.check(["pip", "download", "--retries", "0", "--index-url", self.server.localhost + "/simple", "ns-test"],
                    entry("Python Requests"),
-                   verify=dict(label="pip", extra=dict(PIP_INDEX_URL=self.server.url + "/simple")))
+                   verify=dict(label="pip", extra=dict(PIP_INDEX_URL=self.server.localhost + "/simple")))
 
     def test_azure_cli(self):
         self.need("az")
@@ -368,17 +368,18 @@ class RealTools(unittest.TestCase):
                 {"name": name, "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": version}}).encode()
         self.addCleanup(setattr, self.server, "respond", self.server.respond)
         self.server.respond = packument
-        env = clean_env(self.home, npm_config_registry=self.server.url + "/", npm_config_fetch_retries="0")
-        labels = [("npm", ["npm", "view", "npm", "version"])]
+        env = clean_env(self.home, npm_config_fetch_retries="0")
+        registry = ["--registry", self.server.url + "/"]           # pnpm 12 ignores npm's variable for it
+        labels = [("npm", ["npm", "view", "npm", "version"] + registry)]
         if c.find_exe("pnpm"):
-            labels.append(("pnpm", ["pnpm", "view", "pnpm", "version"]))
+            labels.append(("pnpm", ["pnpm", "view", "pnpm", "version"] + registry))
         trusting = self.configure(env, entry("npm"))
         for label, cmd in labels:
             self.assertIn("1.0.0", self.run_tool(cmd, trusting))
         self.undo(env)
         for label, cmd in labels:
             with self.subTest(label):
-                self.verify("fail", env, label)
+                self.verify("fail", env, label, args=registry)
 
     # ---- Java trust store, on a copy so the installed JDK stays as it is
     def _java(self):
