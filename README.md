@@ -3,6 +3,9 @@
 Scripts for Linux, macOS and Windows that detect popular CLI tools, libraries and frameworks on a device that goes
 through SSL inspection (MITM), and configure them to trust the Netskope certificate bundle.
 
+To configure a tool by hand, or to read about one that the scripts can't configure, see the
+[SSL inspection guides for development and CLI tools](docs/ssl-inspection-guides.md).
+
 ## Repository layout
 | Path | Purpose |
 |------|---------|
@@ -10,6 +13,7 @@ through SSL inspection (MITM), and configure them to trust the Netskope certific
 | `ns_deploy_tools.py` | Unattended, for MDM. No prompts, no scanning, no downloading. Replays the saved config. |
 | `ns_tools_common.py` | Shared tool definitions and helpers. Must sit next to both scripts. |
 | `ns_tools_manage.py` | The `--verify` and `--uninstall` commands of both scripts. |
+| [`docs/ssl-inspection-guides.md`](docs/ssl-inspection-guides.md) | Manual instructions for each tool, on Windows, macOS and Linux. |
 | `tests/` | Automated tests. See [Tests](#tests). |
 
 Configures developer tools (git, npm, pip, AWS CLI, gcloud, Java, JetBrains IDEs, ...) to trust the Netskope SSL-inspection
