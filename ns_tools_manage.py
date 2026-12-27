@@ -429,7 +429,8 @@ def run_check(check, env, bundle=None):
     if check.get("python"):
         cmd[0], has_requests = find_python(env)
         if cmd[0] and not has_requests:
-            return check["label"], "skipped", "the requests package is not installed for %s" % cmd[0]
+            return check["label"], "skipped", "%s has no requests package%s" % (
+                cmd[0], " that SYSTEM can see (a user's own packages are hidden from it)" if c.is_windows_system() else "")
     if not cmd[0] or not c.find_exe(cmd[0]):
         return None
     env = dict(env, **check.get("env", {}))
