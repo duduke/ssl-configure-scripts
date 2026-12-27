@@ -357,6 +357,29 @@ class RealTools(unittest.TestCase):
             tool = next(t for t in c.TOOLS if t["name"] == entry("Yarn"))
             self.assertIsNone(c.read_setting(tool, c.tool_setting(tool)[0]))
 
+    def test_cached_answer_is_not_ok(self):
+        """Having fetched the package before, npm answers from its cache when it refuses the certificate."""
+        self.need("npm")
+
+        def packument(handler):
+            name = handler.path.strip("/").split("/")[0].split("?")[0]
+            version = dict(name=name, version="1.0.0", dist=dict(tarball=self.server.url + "/x.tgz", shasum="0" * 40))
+            return 200, "application/json", json.dumps(
+                {"name": name, "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": version}}).encode()
+        self.addCleanup(setattr, self.server, "respond", self.server.respond)
+        self.server.respond = packument
+        env = clean_env(self.home, npm_config_registry=self.server.url + "/", npm_config_fetch_retries="0")
+        labels = [("npm", ["npm", "view", "npm", "version"])]
+        if c.find_exe("pnpm"):
+            labels.append(("pnpm", ["pnpm", "view", "pnpm", "version"]))
+        trusting = self.configure(env, entry("npm"))
+        for label, cmd in labels:
+            self.assertIn("1.0.0", self.run_tool(cmd, trusting))
+        self.undo(env)
+        for label, cmd in labels:
+            with self.subTest(label):
+                self.verify("fail", env, label)
+
     # ---- Java trust store, on a copy so the installed JDK stays as it is
     def _java(self):
         self.need("keytool")

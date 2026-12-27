@@ -324,8 +324,16 @@ def logged_in_user():
                 candidates += [row[2] for row in rows if len(row) > 2 and int(row[1]) >= 1000]
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    import pwd
     for name in candidates:
-        if name and name not in ("root", "loginwindow", "_mbsetupuser"):
+        try:
+            name = pwd.getpwnam(name or "").pw_name
+        except KeyError:
+            try:
+                name = pwd.getpwuid(int(name or "")).pw_name     # `who` of Ubuntu 26.04 prints the user ID
+            except (KeyError, ValueError, OverflowError):
+                continue
+        if name not in ("root", "loginwindow", "_mbsetupuser"):
             return name
     return None
 

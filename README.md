@@ -41,7 +41,7 @@ Options: `--bundle PATH`, `--tenant HOST`, `--all` (no per-tool questions), `--d
 
 * Endpoint: `GET https://<tenant>/api/v2/services/certs/subordinates?purpose=tenant_ca`. **It is not in Netskope's
   public documentation.** It was taken from a community script (ns-toconnor/ssl-configure-script), so confirm it
-  with Netskope before relying on it.
+  with Netskope before relying on it. It worked with one real tenant.
 * The token needs read access to `/api/v2/services/certs/subordinates`. A Bearer header is tried first, then the
   `Netskope-Api-Token` header.
 * The token is read from `NETSKOPE_API_TOKEN` or a hidden prompt. It is never written to the config, the log or the
@@ -54,7 +54,8 @@ Options: `--bundle PATH`, `--tenant HOST`, `--all` (no per-tool questions), `--d
 
 ## 2. MDM deployment
 Ship one folder containing `ns_deploy_tools.py`, `ns_tools_common.py`, `ns_tools_config.json`
-and `netskope-cert-bundle.pem`, then run:
+and `netskope-cert-bundle.pem`, then run one of the commands below. Add `ns_tools_manage.py` to use `--verify`
+or `--uninstall`.
 
     python ns_deploy_tools.py                     # bundle next to the script
     python ns_deploy_tools.py --bundle <path>     # or pass the bundle path
@@ -160,6 +161,6 @@ folders. Tools that are not installed are skipped.
 variable too. GitHub Actions runs everything on Linux, macOS and Windows for each pull request, and weekly.
 
 ## Status
-The certificate download API was tested only against a local mock server. It has **not** been run against a real tenant.
+The certificate download API worked against one real tenant, from Windows. The tests use a local mock server.
 Not covered by tests: a real MDM agent, Ubuntu Livepatch (stub command only), GitLab CLI, Fastlane, Amplify, Salesforce
 CLI and Shopify CLI. Test before wide deployment.

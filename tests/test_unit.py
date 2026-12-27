@@ -112,6 +112,19 @@ class TenantApi(Base):
         self.assertNotIn(self.TOKEN, self.output + read(c.LOG_FILE))
         self.assertEqual(self.server.requests, ["GET " + n.CERT_API_PATH])
 
+    def test_order_is_checked_without_openssl(self):
+        root, intermediate = read(self.pki.root), read(self.pki.intermediate)
+        # one item that holds both certificates is what a real tenant returns
+        host = self.serve(lambda handler: (200, "application/json", json.dumps({"certificates": [
+            {"certificate": root, "issuer": intermediate, "purpose": "tenant_ca", "state": "active"}]}).encode()))
+        with mock.patch.dict(os.environ, PATH=""):
+            self.assertEqual(n.order_intermediate_first(n.fetch_tenant_certs(host, self.TOKEN)),
+                             ([intermediate, root], "swapped into Intermediate -> Root order"))
+            self.assertEqual(n.order_intermediate_first([intermediate, root]), ([intermediate, root], None))
+            self.assertIn("do not look like", n.order_intermediate_first([intermediate, read(self.rotated.root)])[1])
+            broken = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+            self.assertIn("could not check", n.order_intermediate_first([broken, root])[1])
+
     def test_falls_back_to_the_classic_token_header(self):
         good = self.certificates(read(self.pki.root))
         host = self.serve(lambda h: good(h) if h.headers.get("Netskope-Api-Token") == self.TOKEN else (401, "text/plain", b""))
@@ -213,6 +226,18 @@ class Versions(Base):
 
 
 class Dispatch(Base):
+    @unittest.skipIf(WINDOWS, "macOS/Linux")
+    def test_logged_in_user_from_who(self):
+        import pwd
+        account = next(a for a in pwd.getpwall() if a.pw_uid and a.pw_name not in ("loginwindow", "_mbsetupuser"))
+        for who, expected in (("root tty1\n%s seat0\n" % account.pw_name, account.pw_name),
+                              ("%d  seat0  2026-12-27\n" % account.pw_uid, account.pw_name),    # Ubuntu 26.04
+                              ("4000000000 seat0\nno-such-user tty1\n", None), ("", None)):
+            with self.subTest(who), mock.patch.object(c, "OS", "linux"), mock.patch.object(c.shutil, "which", return_value=None), \
+                    mock.patch.object(c, "run", return_value=mock.Mock(stdout=who)), mock.patch.dict(os.environ):
+                os.environ.pop("SUDO_USER", None)
+                self.assertEqual(c.logged_in_user(), expected)
+
     def test_every_entry_uses_a_known_method(self):
         known = {"env", "cmd", "curlrc", "keytool", "linux_store", "winget", "node_sysca", "yarn", "hgrc",
                  "manual", "os_store", "depends", "linux_store_hint"}

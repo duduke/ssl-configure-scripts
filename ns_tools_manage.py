@@ -333,8 +333,10 @@ CHECKS = [
     dict(label="gcloud", entry="gcloud", cmd=["gcloud", "projects", "describe", "netskope-verify"],
          env=dict(CLOUDSDK_AUTH_DISABLE_CREDENTIALS="1", CLOUDSDK_CORE_DISABLE_PROMPTS="1"),
          reached=r"PERMISSION_DENIED|UNAUTHENTICATED|NOT_FOUND|does not have permission|HttpError|HTTPError|not found|40[134]"),
-    dict(label="npm", entry="npm", cmd=["npm", "view", "npm", "version", "--fetch-retries=0", "--prefer-online"], reached=r"\bE4\d\d\b"),
-    dict(label="pnpm", entry="npm", cmd=["pnpm", "view", "pnpm", "version"], env=dict(npm_config_fetch_retries="0"),
+    # with a used cache, npm hides a refused certificate and answers from the cache, even with --prefer-online
+    dict(label="npm", entry="npm", cmd=["npm", "view", "npm", "version", "--fetch-retries=0", "--cache", "{dir}/cache"],
+         reached=r"\bE4\d\d\b"),
+    dict(label="pnpm", entry="npm", cmd=["pnpm", "view", "pnpm", "version", "--cache", "{dir}/cache"], env=dict(npm_config_fetch_retries="0"),
          reached=r"\b40\d\b"),
     # "yarn info" hides the reason when a certificate is refused, so add a small package to the temporary folder
     dict(label="Yarn", entry="Yarn", cmd=["yarn", "add", "--ignore-scripts", "--non-interactive", "--no-lockfile",
