@@ -261,8 +261,8 @@ class RealTools(unittest.TestCase):
         write(os.path.join(self.work, "build.gradle"), "repositories { maven { url = '%s/m2' } }\n"
               "configurations { x }\ndependencies { x 'a:b:1' }\ntasks.register('fetch') { doLast { configurations.x.files } }\n"
               % self.server.url)
-        self.addCleanup(self.run_tool, ["gradle", "--stop"], env)
-        self.check(["gradle", "-q", "fetch"], entry("Android Studio"), env=extra)
+        # a background process would keep the output open, and on Windows the test would wait for it for hours
+        self.check(["gradle", "--no-daemon", "-q", "fetch"], entry("Android Studio"), env=extra)
 
     def test_pip(self):
         self.need("pip")          # pip 25.1 on Python 3.14 crashes on an IP address
