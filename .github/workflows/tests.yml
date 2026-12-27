@@ -123,7 +123,7 @@ jobs:
           echo "NS_TEST_JETBRAINS=$RUNNER_TEMP/ide" >> "$GITHUB_ENV"
           echo "NS_TEST_STORAGE_EXPLORER=$RUNNER_TEMP/explorer" >> "$GITHUB_ENV"
           curl -fsSL -o "$RUNNER_TEMP/snowflake.deb" https://sfc-repo.snowflakecomputing.com/odbc/linux/3.4.1/snowflake-odbc-3.4.1.x86_64.deb
-          sudo apt-get update -q && sudo apt-get install -y -q xvfb dbus-x11 libsecret-1-0 unixodbc "$RUNNER_TEMP/snowflake.deb"
+          sudo apt-get update -q && sudo apt-get install -y -q xvfb dbus-x11 gnome-keyring libsecret-1-0 unixodbc "$RUNNER_TEMP/snowflake.deb"
           # the driver's installer names a library version that this Ubuntu no longer has
           sudo sed -i 's/libodbcinst.so.1/libodbcinst.so.2/' /usr/lib/snowflake/odbc/lib/simba.snowflake.ini
       - run: python3 -m unittest -v tests.test_tools.RealTools.test_jetbrains_ide

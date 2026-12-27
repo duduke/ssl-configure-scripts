@@ -169,7 +169,9 @@ class LinuxStore(SystemTest):
 
         def start():
             server.reset()
-            r = subprocess.run(["timeout", "-k", "5", "40", "dbus-run-session", "--", "xvfb-run", "-a", os.path.join(folder, "StorageExplorerExe"), "--no-sandbox"],
+            r = subprocess.run(["timeout", "-k", "5", "40", "dbus-run-session", "--", "sh", "-c",      # it needs an unlocked keyring
+                                "echo x | gnome-keyring-daemon --unlock --components=secrets; "
+                                'exec xvfb-run -a "$0" --no-sandbox', os.path.join(folder, "StorageExplorerExe")],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
             self.assertGreater(server.attempts, 0, r.stdout[-3000:])
             return server.requests

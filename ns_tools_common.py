@@ -120,7 +120,7 @@ TOOLS = [
     dict(name="NuGet (Windows)", exes=["nuget", "dotnet"], method="os_store", platforms=("win",),
          note="Netskope client installs the cert in the Windows store"),
     dict(name="NuGet (Linux)", old_names=["NuGet (Linux/Mac)"], exes=["dotnet", "nuget"], method="env", var="SSL_CERT_FILE",
-         platforms=("linux",), note=".NET on Linux finds its trusted certificates the way OpenSSL does"),
+         platforms=("linux",), note=".NET on Linux finds its trusted certificates the way OpenSSL does. If a build still fails, run: dotnet build-server shutdown"),
     dict(name="NuGet (Mac)", old_names=["NuGet (Linux/Mac)"], exes=["dotnet", "nuget"], method="os_store", platforms=("mac",),
          note=".NET on macOS uses the keychain, where the Netskope client installs its certificate"),
     dict(name="Visual Studio Code", exes=["code"], method="os_store", platforms=ALL,

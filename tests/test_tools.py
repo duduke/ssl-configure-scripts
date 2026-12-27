@@ -225,7 +225,8 @@ class RealTools(unittest.TestCase):
               '<configuration><packageSources><clear/><add key="x" value="%s/v3/index.json"/></packageSources></configuration>'
               % self.server.url)
         project = write(os.path.join(self.work, "x.csproj"), m.NUGET_PROJECT)
-        self.check(["dotnet", "restore", project], entry("NuGet"), env=dict(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1"),
+        self.check(["dotnet", "restore", project], entry("NuGet"),
+                   env=dict(DOTNET_CLI_TELEMETRY_OPTOUT="1", MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0"),
                    verify="NuGet")
 
     def test_swift_package_manager(self):

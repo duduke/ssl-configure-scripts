@@ -445,10 +445,12 @@ CHECKS = [
     dict(label="Conda", entry="Conda", cmd=["conda", "search", "--override-channels", "-c", "{url}", "netskope-verify"],
          url="https://conda.anaconda.org/netskope-verify", env=dict(CONDA_REMOTE_MAX_RETRIES="0"),
          reached=r"HTTP (404|403|401)|PackagesNotFound|UnavailableInvalidChannel"),
-    # restores into the temporary folder, so that nothing is left behind and no earlier download hides the answer
+    # restores into the temporary folder, so that nothing is left behind and no earlier download hides the answer;
+    # without its background process, which .NET 11 keeps running with the certificates it had when it started
     dict(label="NuGet", entry="NuGet", cmd=["dotnet", "restore", "{dir}/nuget.csproj"], needs="dotnet",
          env=dict(NUGET_PACKAGES="{dir}/packages", NUGET_HTTP_CACHE_PATH="{dir}/cache", DOTNET_CLI_TELEMETRY_OPTOUT="1",
-                  DOTNET_NOLOGO="1", NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT="1"), reached=r"NU110[1-3]|\b40[134]\b"),
+                  DOTNET_NOLOGO="1", MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0",
+                  NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT="1"), reached=r"NU110[1-3]|\b40[134]\b"),
     # the search goes through Docker's background service, which is what pulls images
     dict(label="Docker", entry="Docker", cmd=["docker", "search", "--limit", "1", "hello-world"], reached=r"status code:? \d+|toomanyrequests"),
     dict(label="Mercurial", entry="Mercurial", cmd=["hg", "identify", "{url}"], url="https://www.mercurial-scm.org/repo/hello",
