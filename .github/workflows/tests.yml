@@ -96,6 +96,9 @@ jobs:
           echo "$RUNNER_TEMP/google-cloud-sdk/bin" >> "$GITHUB_PATH"
       - name: Real tools against an inspected connection
         run: python -m unittest -v tests.test_tools
+      - name: The --verify commands against the real services
+        if: ${{ !cancelled() }}
+        run: python ns_configure_tools.py --verify --all || [ $? -eq 3 ]      # 3 = a service could not be reached
       - name: Machine-wide changes (macOS, Linux)
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: sudo --preserve-env=NS_TEST_SYSTEM env "PATH=$PATH" "$(which python)" -m unittest -v tests.test_system tests.test_unit.Scripts

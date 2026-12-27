@@ -8,6 +8,7 @@ For every tool installed on this machine:
 Missing tools are skipped. List tools in NS_TEST_REQUIRE (comma-separated, or "all") to fail instead, as CI does.
 """
 import json, os, re, shutil, subprocess, sys, unittest
+from unittest import mock
 
 from tests.support import InspectedServer, MACOS, Pki, REPO, SYSTEM_TESTS, WINDOWS, clean_env, temp_dir, write
 import ns_tools_common as c
@@ -18,6 +19,17 @@ TIMEOUT = 150
 APPLY = ("import json, sys; sys.path.insert(0, sys.argv[1]); import ns_tools_common as c; "
          "tools = {t['name']: t for t in c.tools_for_this_os()}; "
          "print('RESULT=' + json.dumps([c.apply_tool(tools[n], sys.argv[2]) for n in sys.argv[3:]]))")
+
+# Both run in their own process, like the scripts, so that only what was really stored counts.
+VERIFY = ("import json, sys; sys.path.insert(0, sys.argv[1]); import ns_tools_manage as m; "
+          "label, url, extra = sys.argv[2], sys.argv[3], json.loads(sys.argv[4]); env = m.new_terminal_env(); "
+          "rows = [m.run_check(dict(k, url=url, env=dict(k.get('env', {}), **extra), cmd=k['cmd'] + sys.argv[5:]), env) "
+          "for k in m.CHECKS if k['label'] == label]; print('RESULT=' + json.dumps([r for r in rows if r]))")
+# Uninstalls only from the test's own folders: the machine's real certificate stores are out of bounds.
+UNDO = ("import json, os, sys; sys.path.insert(0, sys.argv[1]); import ns_tools_manage as m; "
+        "m._undo_linux_store = m._undo_winget = lambda: []; "
+        "m._undo_java = m._undo_java if 'nstest-' in os.environ.get('JAVA_HOME', '') else lambda: []; "
+        "print('RESULT=' + json.dumps(m.uninstall()))")
 
 NODE_FETCH = ("require('https').get(process.argv[1], r => r.resume())"
               ".on('error', e => { console.error(e.message); process.exit(1) })")
@@ -87,56 +99,87 @@ class RealTools(unittest.TestCase):
                         pass
         return found
 
-    def clear_registry(self, names):
+    def clear_registry(self):
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
-            for name in names:
+            for name in self.registry_env():
                 winreg.DeleteValue(key, name)
 
-    def configure(self, env, *entries):
-        r = subprocess.run([sys.executable, "-c", APPLY, REPO, self.pki.bundle] + list(entries),
-                           env=env, cwd=self.work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def script(self, code, env, *args):
+        env = dict(env, SHELL=shutil.which("zsh" if MACOS else "bash") or "")
+        r = subprocess.run([sys.executable, "-c", code, REPO] + list(args), env=env, cwd=self.work, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, errors="replace")
         line = [x for x in r.stdout.splitlines() if x.startswith("RESULT=")]
         self.assertTrue(line, r.stdout + r.stderr)
-        for name, (status, detail) in zip(entries, json.loads(line[0][len("RESULT="):])):
+        return json.loads(line[0][len("RESULT="):])
+
+    def verify(self, expected, env, label, url=None, extra=None, args=()):
+        self.server.reset()
+        rows = self.script(VERIFY, env, label, url or self.server.url + "/verify", json.dumps(extra or {}), *args)
+        self.assertEqual([row[1] for row in rows], [expected], rows)
+
+    def undo(self, env):
+        rows = self.script(UNDO, env)
+        self.assertTrue(rows, "nothing was undone")
+        self.assertEqual({row[1] for row in rows}, {"undone"}, rows)
+        self.assertEqual(self.script(UNDO, env), [], "a second uninstall must find nothing")
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".netskope-dev-tools.json")))
+
+    def configure(self, env, *entries):
+        for name, (status, detail) in zip(entries, self.script(APPLY, env, self.pki.bundle, *entries)):
             self.assertEqual(status, "ok", "%s: %s" % (name, detail))
         if WINDOWS:
             new = self.registry_env()
-            self.addCleanup(self.clear_registry, list(new))
+            self.addCleanup(self.clear_registry)
             return dict(env, **new)
         return env
 
-    def check(self, cmd, *entries, env=None, stdin=None):
-        env = clean_env(self.home, **(env or {}))
+    def check(self, cmd, *entries, env=None, stdin=None, verify=None):
+        """`verify`: the label of the tool's --verify check, or arguments for self.verify()."""
+        verify = dict(label=verify) if isinstance(verify, str) else verify
+        clean = env = clean_env(self.home, **(env or {}))
         out = self.run_tool(cmd, env, stdin)
         self.assertGreater(self.server.attempts, 0, "the tool never connected, so this test proves nothing:\n" + out)
         self.assertEqual(self.server.requests, [], "the tool accepted an untrusted certificate:\n" + out)
+        if verify:
+            self.verify("fail", clean, **verify)
         env = self.configure(env, *entries)
         self.server.reset()
         out = self.run_tool(cmd, env, stdin)
         self.assertTrue(self.server.requests, "still refused after configuration (%d connections):\n%s"
                         % (self.server.attempts, out))
+        if verify:
+            self.verify("ok", clean, **verify)
+        self.undo(clean)
+        self.server.reset()
+        out = self.run_tool(cmd, clean, stdin)
+        self.assertGreater(self.server.attempts, 0, out)
+        self.assertEqual(self.server.requests, [], "still trusted after --uninstall:\n" + out)
 
     # ---- SSL_CERT_FILE
     def test_openssl(self):
         self.need("openssl")
         self.check(["openssl", "s_client", "-quiet", "-verify_return_error", "-connect", self.server.url[8:]],
-                   entry("OpenSSL"), stdin="GET /openssl HTTP/1.0\n\n")
+                   entry("OpenSSL"), stdin="GET /openssl HTTP/1.0\n\n",
+                   verify="OpenSSL")
 
     def test_ruby(self):
         self.need("ruby")
-        self.check(["ruby", "-rnet/http", "-e", "Net::HTTP.get(URI(ARGV[0]))", self.server.url + "/ruby"], entry("OpenSSL"))
+        self.check(["ruby", "-rnet/http", "-e", "Net::HTTP.get(URI(ARGV[0]))", self.server.url + "/ruby"], entry("OpenSSL"),
+                   verify="Ruby")
 
     def test_go(self):
         if WINDOWS or MACOS:
             self.skipTest("Go reads only the OS store on this system; see test_system.py")
         self.need("go")
         self.check(["go", "list", "-m", "-versions", "example.com/x"], entry("OpenSSL"),
-                   env=dict(GOPROXY=self.server.url, GONOSUMDB="*", GOFLAGS="-mod=mod", GOTOOLCHAIN="local"))
+                   env=dict(GOPROXY=self.server.url, GONOSUMDB="*", GOFLAGS="-mod=mod", GOTOOLCHAIN="local"),
+                   verify="Go")
 
     def test_svn(self):
         self.need("svn")
-        self.check(["svn", "--non-interactive", "ls", self.server.localhost + "/svn"], entry("OpenSSL"))
+        self.check(["svn", "--non-interactive", "ls", self.server.localhost + "/svn"], entry("OpenSSL"),
+                   verify=dict(label="Subversion", url=self.server.localhost + "/svn"))
 
     def test_glab(self):
         self.need("glab")
@@ -147,7 +190,8 @@ class RealTools(unittest.TestCase):
         self.need("curl")
         if WINDOWS:
             self.skipTest("curl on Windows uses the OS store; see test_system.py")
-        self.check(["curl", "-sS", self.server.url + "/curl"], entry("cURL"))
+        self.check(["curl", "-sS", self.server.url + "/curl"], entry("cURL"),
+                   verify="cURL")
 
     # ---- other environment variables
     def test_git(self):
@@ -155,23 +199,26 @@ class RealTools(unittest.TestCase):
         self.check(["git", "ls-remote", self.server.url + "/repo.git"], "Git",
                    # Git for Windows may default to schannel, which reads the Windows store; see test_system.py
                    env=dict(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.sslBackend", GIT_CONFIG_VALUE_0="openssl")
-                   if WINDOWS else None)
+                   if WINDOWS else None, verify=dict(label="Git", url=self.server.url + "/repo.git"))
 
     def test_python_requests(self):
         python = os.environ.get("NS_TEST_PYTHON", sys.executable)
         if subprocess.run([python, "-c", "import requests"], stderr=subprocess.DEVNULL).returncode:
             self.need("requests")
         self.check([python, "-c", "import requests, sys; requests.get(sys.argv[1])", self.server.url + "/requests"],
-                   entry("Python Requests"))
+                   entry("Python Requests"),
+                   verify="Python Requests")
 
     def test_pip(self):
         self.need("pip")
         self.check(["pip", "download", "--retries", "0", "--index-url", self.server.url + "/simple", "ns-test"],
-                   entry("Python Requests"))
+                   entry("Python Requests"),
+                   verify=dict(label="pip", extra=dict(PIP_INDEX_URL=self.server.url + "/simple")))
 
     def test_azure_cli(self):
         self.need("az")
-        self.check(["az", "rest", "--skip-authorization-header", "--url", self.server.url + "/az"], entry("Python Requests"))
+        self.check(["az", "rest", "--skip-authorization-header", "--url", self.server.url + "/az"], entry("Python Requests"),
+                   verify="Azure CLI")
 
     def test_oci_cli(self):
         self.need("oci")
@@ -180,18 +227,20 @@ class RealTools(unittest.TestCase):
         config = write(os.path.join(self.work, "oci.cfg"),
                        "[DEFAULT]\nuser=ocid1.user.oc1..a\ntenancy=ocid1.tenancy.oc1..a\nregion=us-ashburn-1\n"
                        "fingerprint=%s\nkey_file=%s\n" % (":".join(["00"] * 16), key))
-        self.check(["oci", "--config-file", config, "raw-request", "--http-method", "GET", "--target-uri",
+        self.check(["oci", "--no-retry", "--config-file", config, "raw-request", "--http-method", "GET", "--target-uri",
                     self.server.url + "/oci"], entry("Python Requests"),
                    env=dict(OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING="True"))
 
     def test_aws(self):
         self.need("aws")
         self.check(["aws", "--endpoint-url", self.server.url, "--no-sign-request", "--region", "us-east-1", "s3", "ls"],
-                   entry("AWS CLI"), env=dict(AWS_MAX_ATTEMPTS="1"))
+                   entry("AWS CLI"), env=dict(AWS_MAX_ATTEMPTS="1"),
+                   verify="AWS CLI")
 
     def test_node(self):
         self.need("node")
-        self.check(["node", "-e", NODE_FETCH, self.server.url + "/node"], entry("NodeJS / "))
+        self.check(["node", "-e", NODE_FETCH, self.server.url + "/node"], entry("NodeJS / "),
+                   verify="Node.js")
 
     def test_heroku(self):
         self.need("heroku")
@@ -200,17 +249,20 @@ class RealTools(unittest.TestCase):
     def test_cargo(self):
         self.need("cargo")
         self.check(["cargo", "search", "zz", "--index", "sparse+%s/index/" % self.server.url], entry("Cargo"),
-                   env=dict(CARGO_NET_RETRY="0", CARGO_HOME=os.path.join(self.home, ".cargo")))
+                   env=dict(CARGO_NET_RETRY="0", CARGO_HOME=os.path.join(self.home, ".cargo")),
+                   verify=dict(label="Cargo", url=self.server.url + "/index/"))
 
     # ---- the tool's own configuration
     def test_npm(self):
         self.need("npm")
-        self.check(["npm", "view", "zz", "--registry", self.server.url + "/", "--fetch-retries", "0"], entry("npm"))
+        self.check(["npm", "view", "zz", "--registry", self.server.url + "/", "--fetch-retries", "0"], entry("npm"),
+                   verify=dict(label="npm", extra=dict(npm_config_registry=self.server.url + "/")))
 
     def test_pnpm(self):
         self.need("pnpm")
         self.check(["pnpm", "view", "zz", "--registry", self.server.url + "/"], entry("npm"),
-                   env=dict(npm_config_fetch_retries="0"))
+                   env=dict(npm_config_fetch_retries="0"),
+                   verify=dict(label="pnpm", args=["--registry", self.server.url + "/"]))
 
     def test_yarn_classic(self):
         self._yarn("yarn1", lambda major: major == 1, ["yarn", "info", "zz", "--registry", self.server.url + "/"])
@@ -230,29 +282,56 @@ class RealTools(unittest.TestCase):
             self.need(label, "no-such-tool")
         write(os.path.join(self.work, "package.json"), '{"name": "ns-test", "private": true}')
         write(os.path.join(self.work, "yarn.lock"), "")
-        self.check([exe] + cmd[1:], entry("Yarn"), env=dict(env or {}, PATH=path))
+        self.check([exe] + cmd[1:], entry("Yarn"), env=dict(env or {}, PATH=path),
+                   verify=dict(label="Yarn", extra=env, args=cmd[3:]) if env is None else dict(label="Yarn", extra=env))
 
     def test_composer(self):
         self.need("composer")
-        write(os.path.join(self.work, "composer.json"), json.dumps(
+        folder = os.path.join(self.home, "composer")
+        write(os.path.join(folder, "config.json"), json.dumps(
             {"repositories": [{"type": "composer", "url": self.server.url}, {"packagist.org": False}]}))
         self.check(["composer", "show", "--no-interaction", "-a", "ns/test"], entry("Composer"),
-                   env=dict(COMPOSER_ALLOW_SUPERUSER="1"))
+                   env=dict(COMPOSER_ALLOW_SUPERUSER="1", COMPOSER_HOME=folder), verify="Composer")
 
     def test_conda(self):
         self.need("conda")
         self.check(["conda", "search", "--override-channels", "-c", self.server.url + "/channel", "zz"], entry("Conda"),
-                   env=dict(CONDA_REMOTE_MAX_RETRIES="0"))
+                   env=dict(CONDA_REMOTE_MAX_RETRIES="0"),
+                   verify="Conda")
 
     def test_gcloud(self):
         self.need("gcloud")
         self.check(["gcloud", "projects", "describe", "ns-test"], entry("gcloud"),
                    env=dict(CLOUDSDK_AUTH_DISABLE_CREDENTIALS="1", CLOUDSDK_CORE_DISABLE_PROMPTS="1",
-                            CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDRESOURCEMANAGER=self.server.url + "/"))
+                            CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDRESOURCEMANAGER=self.server.url + "/"),
+                   verify="gcloud")
 
     def test_mercurial(self):
         self.need("hg")
-        self.check(["hg", "identify", self.server.localhost + "/hg"], entry("Mercurial"))
+        self.check(["hg", "identify", self.server.localhost + "/hg"], entry("Mercurial"),
+                   verify=dict(label="Mercurial", url=self.server.localhost + "/hg"))
+
+    # ---- values that were there before
+    def test_uninstall_restores_earlier_values(self):
+        """Two runs, then --uninstall: the setting from before the first run must be back."""
+        earlier = os.path.join(self.home, "company.pem")
+        shutil.copy(self.pki.root, earlier)
+        env = clean_env(self.home, COMPOSER_HOME=os.path.join(self.home, "composer"), COMPOSER_ALLOW_SUPERUSER="1")
+        with mock.patch.dict(os.environ, env, clear=True):
+            for prefix in ("npm", "Yarn", "Composer", "Conda", "gcloud"):
+                tool = next(t for t in c.TOOLS if t["name"].startswith(prefix))
+                if not c.find_exe(tool["exes"][0]):
+                    continue
+                with self.subTest(prefix):
+                    get, set_, unset = c.tool_setting(tool)
+                    c.run([arg.replace("{value}", earlier) for arg in set_], cwd=self.home)
+                    self.addCleanup(c.run, unset, cwd=self.home)      # root's Yarn 1 ignores HOME
+                    self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(earlier))
+                    self.configure(env, tool["name"])
+                    self.configure(env, tool["name"])
+                    self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(self.pki.bundle))
+                    self.undo(env)
+                    self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(earlier))
 
     # ---- Java trust store, on a copy so the installed JDK stays as it is
     def _java(self):
@@ -266,20 +345,29 @@ class RealTools(unittest.TestCase):
         # keytool configures the copy through JAVA_HOME; the tools under test run on the real JDK with that store
         return real, store, os.path.join(self.work, "jdk")
 
-    def _check_java(self, cmd, env, home):
+    def _check_java(self, cmd, env, home, verify=None):
         env = clean_env(self.home, **env)
         out = self.run_tool(cmd, env)
         self.assertGreater(self.server.attempts, 0, out)
         self.assertEqual(self.server.requests, [], out)
+        if verify:
+            self.verify("fail", env, "Java", extra=verify)
         self.configure(dict(env, JAVA_HOME=home), entry("Java"))
         self.server.reset()
         out = self.run_tool(cmd, env)
         self.assertTrue(self.server.requests, out)
+        if verify:
+            self.verify("ok", env, "Java", extra=verify)
+        self.undo(dict(env, JAVA_HOME=home))
+        self.server.reset()
+        self.run_tool(cmd, env)
+        self.assertEqual(self.server.requests, [])
 
     def test_java(self):
         real, store, home = self._java()
         source = write(os.path.join(self.work, "Fetch.java"), JAVA_FETCH)
-        self._check_java(["java", "-Djavax.net.ssl.trustStore=" + store, source, self.server.url + "/java"], {}, home)
+        self._check_java(["java", "-Djavax.net.ssl.trustStore=" + store, source, self.server.url + "/java"], {}, home,
+                         verify=dict(JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=" + store.replace("\\", "/")))
 
     def test_maven(self):
         self.need("mvn")

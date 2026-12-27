@@ -1,0 +1,469 @@
+"""
+ns_tools_manage.py - the --uninstall and --verify commands of ns_configure_tools.py and ns_deploy_tools.py.
+
+--uninstall puts back the values that ns_tools_common.remember() saved, and removes what had no earlier value.
+            A setting that someone changed after the script ran is left alone.
+--verify    runs a harmless, read-only command of each tool, as a new terminal would, and reports whether the tool
+            trusts the certificate it is shown.
+
+Both return rows of (name, status, detail). Standard library only.
+"""
+import os, re, shutil, ssl, subprocess, tempfile
+from urllib.parse import urlsplit
+
+import ns_tools_common as c
+
+
+# -------------------------------------------------------------- uninstall
+class Step:
+    """One change that --uninstall would make: `name`, what happens (`detail`), and the function that does it."""
+
+    def __init__(self, name, detail, action):
+        self.name, self.detail, self.action = name, detail, action
+
+    def run(self):
+        try:
+            problem = self.action()
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            problem = str(e) or type(e).__name__
+        return (self.name, "fail", "%s: %s" % (self.detail, problem)) if problem else (self.name, "undone", self.detail)
+
+
+def _checked(cmd, **options):
+    """Run a command; return its output when it fails, else None."""
+    r = c.run(cmd, **options)
+    return ((r.stdout + r.stderr).strip()[-300:] or "exit code %d" % r.returncode) if r.returncode else None
+
+
+def _forget(key):
+    state = c.load_state()
+    if state.pop(key, None) is not None:
+        c.save_state(state)
+
+
+def _describe(what, previous):
+    return "%s: %s" % (what, "restored to %s" % previous if previous is not None else "removed")
+
+
+def _undo_profiles():
+    start, end = c.PROFILE_MARKERS
+    for path in c.shell_profiles():
+        text = c.read_text(path)
+        if start not in text:
+            continue
+
+        def remove(path=path, text=text):
+            before, rest = text.split(start, 1)
+            if end not in rest:
+                return "the end marker is missing; remove the netskope-dev-tools block by hand"
+            after = rest.split(end, 1)[1]
+            # the block was added as "\n" + block + "\n"
+            text = (before[:-1] if before.endswith("\n") else before) + (after[1:] if after.startswith("\n") else after)
+            if text or os.path.islink(path):
+                c.write_text(path, text)
+            else:
+                os.unlink(path)
+        yield Step("Environment variables", "block removed from %s" % path, remove)
+
+
+def _undo_windows_env():
+    import winreg
+    machine = c.is_windows_system()
+    state = c.load_state()
+    for name in c.env_names():
+        key, stored = "env:" + name, c.windows_env(name, machine)
+        record = state.get(key)
+        if not stored or not c.is_ours(stored[0], record):
+            continue
+        previous = record.get("previous") if record else None
+
+        def restore(name=name, key=key, previous=previous, kind=(record or {}).get("type")):
+            hive, path = c._windows_env_key(machine)
+            with winreg.OpenKey(hive, path, 0, winreg.KEY_SET_VALUE) as k:
+                if previous is None:
+                    winreg.DeleteValue(k, name)
+                else:
+                    winreg.SetValueEx(k, name, 0, kind or winreg.REG_SZ, previous)
+            _announce_env_change()
+            _forget(key)
+        yield Step("Environment variables", _describe(name, previous), restore)
+
+
+def _announce_env_change():
+    """Tell Explorer, so that new terminals see the change without signing out (setx does the same)."""
+    import ctypes
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 0x0002, 5000, None)
+
+
+def _undo_setting(tool):
+    if not c.find_exe(tool["cmd"][0] if tool.get("cmd") else tool["exes"][0]):
+        return
+    get, set_, unset = c.tool_setting(tool)
+    if not get:
+        return
+    key, current = c.setting_key(tool, get), c.read_setting(tool, get)
+    record = c.load_state().get(key)
+    if not c.is_ours(current, record):
+        return
+    previous = record.get("previous") if record else None
+
+    def restore():
+        cmd = unset if previous is None else [arg.replace("{value}", previous) for arg in set_]
+        problem = _checked(cmd, cwd=os.path.expanduser("~"))
+        if not problem:
+            _forget(key)
+        return problem
+    yield Step(tool["name"], _describe(get[-1], previous), restore)
+
+
+def _undo_curlrc():
+    for key, record in c.load_state().items():
+        if not key.startswith("curlrc:"):
+            continue
+        path = key[len("curlrc:"):]
+
+        def restore(path=path, key=key, record=record):
+            if os.path.exists(path):
+                lines = [l for l in c.read_text(path).splitlines(True) if l.strip() not in record["lines"]]
+                if lines or not record.get("created"):
+                    c.write_text(path, "".join(lines))
+                else:
+                    os.unlink(path)
+            _forget(key)
+        yield Step("cURL (Windows)", "options removed from %s" % path, restore)
+
+
+def _undo_hgrc():
+    path = c.hgrc_path()
+    text = c.read_text(path)
+    key = "hgrc:" + path
+    record = c.load_state().get(key)
+    if not c.is_ours(c.hgrc_value(text), record):
+        return
+    previous = record.get("previous") if record else None
+
+    def restore():
+        out, in_web = [], False
+        for line in text.splitlines():
+            if line.strip().startswith("["):
+                in_web = line.strip().lower() == "[web]"
+            elif in_web and line.strip().lower().startswith("cacerts"):
+                if previous is None:
+                    continue
+                line = "cacerts = %s" % previous
+            out.append(line)
+        # drop a [web] section left with nothing in it
+        kept = [line for i, line in enumerate(out)
+                if line.strip().lower() != "[web]" or any(l.strip() for l in _section(out, i))]
+        while kept and not kept[-1].strip():
+            kept.pop()
+        if kept:
+            c.write_text(path, "\n".join(kept) + "\n")
+        else:
+            os.unlink(path)
+        _forget(key)
+    yield Step("Mercurial", _describe("[web] cacerts", previous), restore)
+
+
+def _section(lines, start):
+    """The lines of the section whose header is at `start`."""
+    for line in lines[start + 1:]:
+        if line.strip().startswith("["):
+            return
+        yield line
+
+
+def _undo_java():
+    call = c.java_keytool()
+    if not call:
+        return
+    for alias in ("netskope-intermediate", "netskope-root"):
+        if c.java_stored(call, alias):
+            def delete(alias=alias):
+                r = call("-delete", "-alias", alias)
+                return (r.stdout + r.stderr).strip()[-300:] if r.returncode else None
+            yield Step("Java (keystore)", "%s removed" % alias, delete)
+
+
+def _undo_linux_store():
+    folder, ext, update = c.linux_store()
+    files = [os.path.join(folder, name + ext) for name in ("netskope-intermediate", "netskope-root", "netskope-cert-bundle")
+             ] if folder else []
+    files = [f for f in files if os.path.exists(f)]
+    if files:
+        def remove():
+            for f in files:
+                os.unlink(f)
+            return _checked(update)
+        yield Step("Linux OS store", "Netskope certificates removed", remove)
+
+
+def _undo_winget():
+    record = c.load_state().get("winget")
+    if not record:
+        return
+
+    def restore():
+        if not record.get("enabled") and c.winget_setting():
+            problem = _checked(["winget", "settings", "--disable", c.WINGET_SETTING])
+            if problem:
+                return problem
+        if record.get("policy") is None and c.winget_policy() is not None:
+            problem = _checked(["reg", "delete", c.WINGET_POLICY_KEY, "/v", "Enable" + c.WINGET_SETTING, "/f"])
+            if problem:
+                return problem
+        _forget("winget")
+    yield Step("WinGet", "certificate pinning setting put back", restore)
+
+
+def undo_steps(machine=True, personal=True):
+    """The changes to undo: those to the machine, those to this account, or both."""
+    methods = {t["method"]: t for t in c.tools_for_this_os()}
+    if personal:
+        for step in (_undo_windows_env() if c.OS == "win" else _undo_profiles()):
+            yield step
+        for tool in c.tools_for_this_os():
+            if tool["method"] in ("cmd", "yarn") and tool.get("scope") != "machine" and not c.is_windows_system():
+                try:
+                    for step in _undo_setting(tool):
+                        yield step
+                except (OSError, ValueError, subprocess.SubprocessError) as e:
+                    yield Step(tool["name"], "could not read its setting", lambda e=e: str(e))
+        for step in _undo_hgrc():
+            yield step
+        for step in _undo_curlrc():
+            yield step
+    if machine:
+        undo = dict(keytool=_undo_java, linux_store=_undo_linux_store, winget=_undo_winget)
+        for method in undo:
+            if method in methods:
+                for step in undo[method]():
+                    yield step
+
+
+def uninstall(user=None, dry_run=False):
+    """Undo everything, or only list it. With `user` (running as root), personal settings are undone as that user."""
+    def rows(**scope):
+        for step in list(undo_steps(**scope)):
+            yield (step.name, "would undo", step.detail) if dry_run else step.run()
+    if not user:
+        return list(rows())
+    return c.run_as_user(user, lambda: rows(machine=False)) + list(rows(personal=False))
+
+
+# ----------------------------------------------------------------- verify
+CERT_ERROR = re.compile(
+    r"certificate[ _]verify[ _]failed|unable to get (local )?issuer|self[- _]signed certificate|SELF_SIGNED_CERT"
+    r"|UNABLE_TO_(GET_ISSUER|VERIFY_LEAF)|\bx509:|PKIX path|UNTRUSTED_ROOT|issuer is not trusted|unknown authority"
+    r"|SSL certificate problem|SSL peer certificate|certificate error|certificate verification failed|SSL validation failed"
+    r"|SSLCertVerificationError|revocation|CERT_TRUST|certificate chain|unknown issuer|invalid peer certificate", re.I)
+NETWORK_ERROR = re.compile(
+    r"could ?n[o']t resolve|cannot resolve|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|no such host"
+    r"|name or service not known|temporary failure in name|getaddrinfo|connection refused|connection reset|unreachable"
+    r"|timed out|connection timeout|failed to connect|connecterror|proxyerror|tunnel", re.I)
+GENERIC_URL = "https://example.com/"
+
+PYTHON_FETCH = "import requests, sys; requests.get(sys.argv[1], timeout=30)"
+NODE_FETCH = ("require('https').get(process.argv[1], r => r.resume())"
+              ".on('error', e => { console.error(e.message); process.exit(1) })")
+JAVA_FETCH = """public class Fetch { public static void main(String[] a) throws Exception {
+  ((java.net.HttpURLConnection) new java.net.URL(a[0]).openConnection()).getResponseCode(); } }
+"""
+
+# label, entry : the TOOLS entry it belongs to (start of its name)
+# cmd          : "{url}" is replaced by `url`, "{host}" by its host:port and "{dir}" by a temporary folder
+# reached      : output that proves an answer arrived although the command failed (no account, no such project, ...)
+CHECKS = [
+    dict(label="OpenSSL", entry="OpenSSL", cmd=["openssl", "s_client", "-brief", "-verify_return_error", "-connect", "{host}"]),
+    dict(label="Ruby", entry="OpenSSL", cmd=["ruby", "-rnet/http", "-e", "Net::HTTP.get(URI(ARGV[0]))", "{url}"]),
+    dict(label="Go", entry="OpenSSL", cmd=["go", "list", "-m", "-versions", "golang.org/x/text"],
+         env=dict(GOFLAGS="-mod=mod", GOTOOLCHAIN="local"), reached=r"40[1-4]|410"),
+    dict(label="Subversion", entry="OpenSSL", cmd=["svn", "info", "--non-interactive", "{url}"],
+         url="https://svn.apache.org/repos/asf/subversion", reached=r"E170013.*Unexpected HTTP|E17000[01]|E160013|E175\d\d\d"),
+    dict(label="cURL", entry="cURL", cmd=["curl", "-sS", "-o", os.devnull, "{url}"]),
+    dict(label="Git", entry="Git", cmd=["git", "ls-remote", "{url}", "HEAD"], url="https://github.com/git/git.git",
+         env=dict(GIT_TERMINAL_PROMPT="0"), reached=r"not found|returned error: \d+|could not read Username"),
+    dict(label="Python Requests", entry="Python Requests", cmd=["python3", "-c", PYTHON_FETCH, "{url}"], needs="requests"),
+    dict(label="pip", entry="Python Requests", cmd=["pip", "download", "--no-deps", "--no-cache-dir", "--retries", "1",
+                                                    "--disable-pip-version-check", "-d", "{dir}", "six"],
+         reached=r"HTTP error 40\d|40\d Client Error|No matching distribution"),
+    dict(label="Azure CLI", entry="Python Requests", cmd=["az", "rest", "--skip-authorization-header", "--url", "{url}"],
+         url="https://management.azure.com/metadata/endpoints?api-version=2020-01-01",
+         reached=r"Not Found|Unauthorized|Forbidden|Bad Request"),
+    dict(label="AWS CLI", entry="AWS CLI", cmd=["aws", "sts", "get-caller-identity", "--no-sign-request", "--region",
+                                                "us-east-1", "--endpoint-url", "{url}"],
+         url="https://sts.us-east-1.amazonaws.com", env=dict(AWS_MAX_ATTEMPTS="1"),
+         reached=r"An error occurred \(|Unable to parse response"),
+    dict(label="Node.js", entry="NodeJS / ", cmd=["node", "-e", NODE_FETCH, "{url}"]),
+    dict(label="gcloud", entry="gcloud", cmd=["gcloud", "projects", "describe", "netskope-verify"],
+         env=dict(CLOUDSDK_AUTH_DISABLE_CREDENTIALS="1", CLOUDSDK_CORE_DISABLE_PROMPTS="1"),
+         reached=r"PERMISSION_DENIED|UNAUTHENTICATED|NOT_FOUND|does not have permission|HttpError|HTTPError|not found|40[134]"),
+    dict(label="npm", entry="npm", cmd=["npm", "view", "npm", "version", "--fetch-retries=0", "--prefer-online"], reached=r"\bE4\d\d\b"),
+    dict(label="pnpm", entry="npm", cmd=["pnpm", "view", "pnpm", "version"], env=dict(npm_config_fetch_retries="0"),
+         reached=r"\b40\d\b"),
+    # "yarn info" hides the reason when a certificate is refused, so add a small package to the temporary folder
+    dict(label="Yarn", entry="Yarn", cmd=["yarn", "add", "--ignore-scripts", "--non-interactive", "--no-lockfile",
+                                          "--cache-folder", "{dir}/cache", "is-number"], yarn=1,
+         reached=r"\b40\d\b|Couldn't find package"),
+    dict(label="Yarn", entry="Yarn", cmd=["yarn", "npm", "info", "typescript", "--fields", "name"], yarn=2,
+         env=dict(YARN_ENABLE_TELEMETRY="0"), reached=r"\b40\d\b|Package not found"),
+    dict(label="Composer", entry="Composer", cmd=["composer", "show", "--no-interaction", "-a", "composer/ca-bundle"],
+         reached=r"\b40\d\b"),
+    dict(label="Conda", entry="Conda", cmd=["conda", "search", "--override-channels", "-c", "{url}", "netskope-verify"],
+         url="https://conda.anaconda.org/netskope-verify", env=dict(CONDA_REMOTE_MAX_RETRIES="0"),
+         reached=r"HTTP (404|403|401)|PackagesNotFound|UnavailableInvalidChannel"),
+    dict(label="Mercurial", entry="Mercurial", cmd=["hg", "identify", "{url}"], url="https://www.mercurial-scm.org/repo/hello",
+         reached=r"HTTP Error \d+|does not appear to be an hg repo"),
+    dict(label="Cargo", entry="Cargo", cmd=["cargo", "search", "--limit", "1", "serde", "--index", "sparse+{url}"],
+         url="https://index.crates.io/", env=dict(CARGO_NET_RETRY="0"), reached=r"config.json not found|HTTP 40\d|got 40\d|status code 40\d|response code: 40\d"),
+    dict(label="Java", entry="Java", cmd=["java", "{dir}/Fetch.java", "{url}"], needs="java11"),
+]
+
+
+def new_terminal_env():
+    """The environment a newly opened terminal would have: this process may have started before the settings existed."""
+    env, names = dict(os.environ), c.env_names()
+    if c.OS != "win":
+        shell = os.environ.get("SHELL") or "/bin/sh"
+        env.update(c.shell_env(shell, names, "-lic" if c.OS == "mac" else "-ic"))
+        return env
+    for name in names:
+        stored = c.windows_env(name, False) or c.windows_env(name, True)
+        for old in [k for k in env if k.lower() == name.lower()]:
+            del env[old]
+        if stored:
+            env[name] = os.path.expandvars(stored[0])
+    return env
+
+
+def _telling_line(output, pattern=None):
+    """The one line of a tool's output that best says what went wrong."""
+    lines = [l.strip() for l in output.splitlines() if l.strip()]
+    for wanted in (pattern, re.compile(r"error|exception|fail|abort", re.I)):
+        for line in lines:
+            if wanted and wanted.search(line):
+                return line[:200]
+    return lines[-1][:200] if lines else "no output"
+
+
+def judge(returncode, output, reached=None):
+    """What a tool's output says: ok, fail (certificate refused) or unknown (no answer, for another reason)."""
+    # the JVM repeats its options, whose text must not be taken for an error
+    output = "\n".join(l for l in output.splitlines() if not l.startswith("Picked up "))
+    if CERT_ERROR.search(output):
+        return "fail", "does not trust the certificate: " + _telling_line(output, CERT_ERROR)
+    if NETWORK_ERROR.search(output):
+        return "unknown", "could not connect: " + _telling_line(output, NETWORK_ERROR)
+    if returncode == 0:
+        return "ok", "connected"
+    if reached and re.search(reached, output):
+        return "ok", "connected (the server answered)"
+    return "unknown", "could not tell (exit code %d): %s" % (returncode, _telling_line(output))
+
+
+def _usable(check, env):
+    if check.get("yarn"):
+        major = c.yarn_major()
+        return major is not None and (major >= 2) == (check["yarn"] == 2)
+    if check.get("needs") == "requests":
+        return c.run([check["cmd"][0], "-c", "import requests"], env=env).returncode == 0
+    if check.get("needs") == "java11":           # older versions cannot run a source file, and a JRE has no compiler
+        r = c.run(["java", "--list-modules"], env=env)
+        return r.returncode == 0 and "jdk.compiler" in r.stdout
+    return True
+
+
+def run_check(check, env):
+    """Run one check. Returns (label, status, detail), or None when the tool is not installed."""
+    cmd = list(check["cmd"])
+    if cmd[0] == "python3" and not c.find_exe("python3"):
+        cmd[0] = "python"
+    if not c.find_exe(cmd[0]):
+        return None
+    check = dict(check, cmd=cmd)
+    url = check.get("url", GENERIC_URL)
+    host = urlsplit(url)
+    env = dict(env, **check.get("env", {}))
+    folder = tempfile.mkdtemp(prefix="ns-verify-")
+    try:
+        if not _usable(check, env):
+            return None
+        c.write_text(os.path.join(folder, "Fetch.java"), JAVA_FETCH)
+        c.write_text(os.path.join(folder, "package.json"), '{"name": "ns-verify", "private": true}')
+        c.write_text(os.path.join(folder, "yarn.lock"), "")
+        for old, new in (("{url}", url), ("{dir}", folder), ("{host}", "%s:%d" % (host.hostname, host.port or 443))):
+            cmd = [arg.replace(old, new) for arg in cmd]
+        r = c.run(cmd, env=env, cwd=folder, timeout=90)
+        status, detail = judge(r.returncode, r.stdout + "\n" + r.stderr, check.get("reached"))
+    except subprocess.TimeoutExpired:
+        status, detail = "unknown", "no answer within 90 seconds"
+    except OSError as e:
+        status, detail = "unknown", str(e)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return check["label"], status, detail
+
+
+def is_inspected(bundle, url=GENERIC_URL):
+    """Whether a Netskope certificate from the bundle vouches for `url`: True, False, or None when it cannot be reached.
+    Without inspection every tool connects, whatever its settings, so --verify would prove nothing."""
+    import socket
+    parts = urlsplit(url)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cadata="".join(pem for _, pem in c.netskope_certs(bundle)))
+    try:
+        with socket.create_connection((parts.hostname, parts.port or 443), timeout=15) as raw:
+            with ctx.wrap_socket(raw, server_hostname=parts.hostname):
+                return True
+    except ssl.SSLCertVerificationError:
+        return False
+    except (OSError, ValueError):
+        return None
+
+
+def verify(selected=None):
+    """Yield (label, status, detail) for the installed tools; `selected`: only those of these TOOLS entries."""
+    env = new_terminal_env()
+    names = [t["name"] for t in c.tools_for_this_os() if selected is None or t["name"] in selected]
+    for check in CHECKS:
+        if any(name.startswith(check["entry"]) if check["entry"] != "Git" else name == "Git" for name in names):
+            row = run_check(check, env)
+            if row:
+                yield row
+
+
+# ---------------------------------------------------------- shared reporting
+def report_uninstall(user=None, dry_run=False, quiet=False):
+    """Run --uninstall, log it and return an exit code."""
+    rows = uninstall(user, dry_run)
+    for name, status, detail in rows:
+        c.log("[%s] %s - %s" % (status.upper(), name, detail), quiet=quiet)
+    failed = sum(1 for row in rows if row[1] == "fail")
+    if not rows:
+        c.log("Nothing to undo.", quiet=quiet)
+    elif not dry_run:
+        c.log("Uninstall finished: %d undone, %d failed." % (len(rows) - failed, failed), quiet=quiet)
+    bundle = os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)
+    if os.path.exists(bundle):
+        c.log("The bundle stays at %s, because other accounts may use it. Delete it if none do." % bundle, quiet=quiet)
+    if c.find_exe("canonical-livepatch"):
+        c.log("Ubuntu Livepatch keeps its ca-certs setting. Change it by hand if you set it.", quiet=quiet)
+    return 1 if failed else 0
+
+
+def report_verify(bundle, selected=None, user=None, quiet=False):
+    """Run --verify, log it and return an exit code: 0 all trusted, 1 a tool refuses the certificate, 3 some unclear."""
+    inspected = is_inspected(bundle) if bundle and c.count_certs(bundle) >= 2 else None
+    if inspected is False:
+        c.log("WARNING: %s is not inspected from this machine, so the results below only show that the tools can connect, "
+              "not that they trust Netskope." % GENERIC_URL, quiet=quiet)
+    elif inspected is None:
+        c.log("WARNING: could not tell whether this connection is inspected.", quiet=quiet)
+    rows = []
+    source = c.run_as_user(user, lambda: verify(selected)) if user else verify(selected)
+    for row in source:
+        rows.append(row)
+        c.log("[%s] %s - %s" % (row[1].upper(), row[0], row[2]), quiet=quiet)
+    count = {status: sum(1 for row in rows if row[1] == status) for status in ("ok", "fail", "unknown")}
+    c.log("Verify finished: %(ok)d ok, %(fail)d refuse the certificate, %(unknown)d unclear." % count, quiet=quiet)
+    return 1 if count["fail"] else 3 if count["unknown"] or not rows else 0
