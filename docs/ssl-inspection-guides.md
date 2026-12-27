@@ -96,11 +96,11 @@ Some marks cover only part of a tool:
 
 A set of Python scripts detects the tools below on a machine and configures most of them to trust the Netskope certificate bundle. They run on Windows, macOS and Linux (Python 3.8+, standard library only). Download them from GitHub: [GitHub - duduke/ssl-configure-scripts](https://github.com/duduke/ssl-configure-scripts)
 
-- `ns_configure_tools.py` - interactive. Gets the certificate bundle, detects the tools on the machine, configures the ones you select and saves your selection to `ns_tools_config.json`. The bundle is built from the Root and Intermediate certificates you downloaded, or downloaded with an API v2 token (see the README for details and the required token permission).
+- `ns_configure_tools.py` - interactive. Gets the certificate bundle, detects the tools on the machine, configures the ones you select and saves your selection to `ns_tools_config.json`. The bundle is built from the Root and Intermediate certificates you downloaded, or downloaded with an API v2 token (see [API download](usage.md#api-download) for details and the required token permission).
 - `ns_deploy_tools.py` - unattended, for MDM. No prompts, no scanning and no downloads: it replays the saved selection with a ready bundle.
 - Both accept `--verify`, which checks that the tools connect through the inspection, and `--uninstall`, which removes the settings again.
 
-The scripts cover most of the tools in this guide on Windows, macOS and Linux, including desktop applications such as the JetBrains IDEs, Android Studio and Azure Storage Explorer. The [list of supported tools](../README.md#supported-tools) shows each tool, and where it was tested. A tool that the scripts have configured doesn't need the manual steps below. Open a new terminal and restart desktop applications afterwards.
+The scripts cover most of the tools in this guide on Windows, macOS and Linux, including desktop applications such as the JetBrains IDEs, Android Studio and Azure Storage Explorer. The [list of supported tools](supported-tools.md) shows each tool, and where it was tested. A tool that the scripts have configured doesn't need the manual steps below. Open a new terminal and restart desktop applications afterwards.
 
 These still need the steps below:
 
@@ -111,7 +111,7 @@ These still need the steps below:
 
 GitHub Copilot, Visual Studio Code and Docker Desktop read the operating system certificate store, so the scripts change nothing for them. There is no known method for Arduino IDE 2.x.
 
-**NOTE:** The scripts are tested automatically on Linux, macOS and Windows. The README also lists what was not tested, so try the scripts on a test machine before a wide deployment.
+**NOTE:** The scripts are tested automatically on Linux, macOS and Windows. The [testing page](testing.md) also lists what was not tested, so try the scripts on a test machine before a wide deployment.
 
 ## Certificate Bundle
 
