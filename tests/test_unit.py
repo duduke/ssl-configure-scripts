@@ -371,6 +371,17 @@ class Uninstall(Base):
         self.assertEqual(self.quiet(m.report_uninstall), 0)
         self.assertIn("Nothing to undo", self.output)
 
+    def test_system_undoes_user_files_while_nobody_is_logged_in(self):
+        os.environ["NS_BUNDLE_DIR"] = os.path.join(self.home, "store")
+        with mock.patch.object(c, "is_windows_system", return_value=True), \
+                mock.patch.object(c, "_windows_target", self.home):
+            path = c.hgrc_path()
+            self.assertTrue(c.hgrc_configure(self.BUNDLE)[0])
+            c._windows_target = None
+            self.assertEqual([step.run()[1] for step in m._undo_hgrc()], ["undone"])
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(list(m._undo_hgrc()), [])
+
     def test_curlrc(self):
         path = os.path.join(self.home, ".curlrc")
         for text in (None, "--silent\n", "--ca-native\n--silent\n"):
@@ -437,6 +448,59 @@ class Verify(Base):
         self.assertFalse(m.is_inspected(self.rotated.bundle, server.url))
         server.close()
         self.assertIsNone(m.is_inspected(self.pki.bundle, server.url))
+
+    def git_check(self, urls, connects):
+        """Run Git's check against made-up sites. `connects(url, public_only)` says whether git gets through."""
+        def run(cmd, env=None, **options):
+            ok = connects(cmd[-2], "GIT_SSL_CAINFO" in env)
+            return subprocess.CompletedProcess(cmd, 0 if ok else 128, "", "" if ok else "SSL certificate problem")
+        check = dict(next(k for k in m.CHECKS if k["label"] == "Git"), url=urls[0], more_urls=urls[1:])
+        with mock.patch.object(c, "run", run), mock.patch.object(c, "find_exe", return_value="git"), \
+                mock.patch.object(m, "is_inspected", return_value=True):
+            return m.run_check(check, {}, self.pki.bundle)
+
+    def test_git_left_out_of_inspection_is_not_ok(self):
+        sites = ["https://a.test/x.git", "https://b.test/x.git"]
+        self.assertEqual(self.git_check(sites, lambda url, public_only: not public_only)[1], "ok")
+        self.assertEqual(self.git_check(sites, lambda url, public_only: "a.test" in url or not public_only)[1], "ok")
+        self.assertEqual(self.git_check(sites, lambda url, public_only: "a.test" in url)[1], "fail")
+        row = self.git_check(sites, lambda url, public_only: True)
+        self.assertEqual(row[1], "unknown")
+        self.assertIn("does not inspect a.test or b.test", row[2])
+
+    def test_site_that_is_not_inspected_is_not_ok(self):
+        server = InspectedServer(self.pki)
+        self.addCleanup(server.close)
+        check = dict(label="x", entry="x", cmd=[sys.executable, "-c", "pass", "{url}"], url=server.url)
+        with mock.patch.object(c, "find_exe", side_effect=lambda name: name):
+            self.assertEqual(m.run_check(check, dict(os.environ), self.pki.bundle)[1], "ok")
+            self.assertEqual(m.run_check(check, dict(os.environ), self.rotated.bundle)[1], "unknown")
+            own_site = dict(check, cmd=check["cmd"][:-1])
+            self.assertEqual(m.run_check(own_site, dict(os.environ), self.rotated.bundle)[1], "ok")
+
+    def test_system_checks_curl_with_the_users_file(self):
+        check, seen = next(k for k in m.CHECKS if k["label"] == "cURL"), []
+
+        def run(cmd, env=None, **options):
+            seen.append(env)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(c, "is_windows_system", return_value=True), mock.patch.object(c, "run", run), \
+                mock.patch.object(c, "find_exe", return_value="curl"), mock.patch.object(c, "_windows_target", self.home):
+            self.assertEqual(m.run_check(check, {})[1], "ok")
+            self.assertEqual(seen[0]["CURL_HOME"], self.home)
+            c._windows_target = None
+            self.assertEqual(m.run_check(check, {})[1], "skipped")
+
+    @unittest.skipUnless(WINDOWS, "Windows sessions")
+    def test_finds_the_user_with_a_session(self):
+        for user in c.windows_session_users():
+            self.assertRegex(user, r"^[^\\]*\\.+$")
+        me = "%s\\%s" % (os.environ["USERDOMAIN"], os.environ["USERNAME"])
+        with mock.patch.object(c, "_windows_target", None):
+            with mock.patch.object(c, "windows_session_users", return_value=[me]):
+                self.assertTrue(os.path.isdir(c.set_windows_target() or ""))
+            with mock.patch.object(c, "windows_session_users", return_value=[]):
+                self.assertIsNone(c.set_windows_target())
 
     def test_exit_codes(self):
         for statuses, code in ((["ok"], 0), (["ok", "fail", "unknown"], 1), (["ok", "unknown"], 3), ([], 3)):

@@ -174,18 +174,19 @@ class WindowsMachine(SystemTest):
         for var in expected:
             self.assertRegex(machine, r"(?i)\b%s\s+REG_\w+\s+.*netskope-cert-bundle\.pem" % re.escape(var))
         self.assertIn("cacerts", read(hgrc))
-        self.assertEqual(self.run_as_system(folder, "--uninstall"), "0", read(os.path.join(folder, "ns_tools.log")))
+        self.assertEqual(self.run_as_system(folder, "--uninstall", user=None), "0", read(os.path.join(folder, "ns_tools.log")))
         machine = subprocess.run(["reg", "query", key], stdout=subprocess.PIPE, text=True).stdout
         self.assertNotIn("netskope-cert-bundle.pem", machine)
         self.assertFalse(os.path.exists(hgrc))
 
-    def run_as_system(self, folder, *args):
+    def run_as_system(self, folder, *args, user=os.environ.get("USERNAME")):
         """Run the deploy script as SYSTEM, the way MDM agents do. Returns its exit code as text."""
+        args = (["--user", user] if user else []) + list(args)
         done = os.path.join(folder, "exit.txt")
         if os.path.exists(done):
             os.unlink(done)
-        job = write(os.path.join(folder, "job.cmd"), '@"%s" "%s" --user %s %s\n@>"%s" echo %%errorlevel%%\n' % (
-            sys.executable, os.path.join(folder, "ns_deploy_tools.py"), os.environ["USERNAME"], " ".join(args), done))
+        job = write(os.path.join(folder, "job.cmd"), '@"%s" "%s" %s\n@>"%s" echo %%errorlevel%%\n' % (
+            sys.executable, os.path.join(folder, "ns_deploy_tools.py"), " ".join(args), done))
         subprocess.run(["schtasks", "/create", "/tn", "nstest", "/tr", job, "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(subprocess.run, ["schtasks", "/delete", "/tn", "nstest", "/f"], stdout=subprocess.DEVNULL)

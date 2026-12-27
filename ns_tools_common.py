@@ -240,6 +240,11 @@ def is_root():
     return OS != "win" and os.geteuid() == 0
 
 
+def has_user_profile():
+    """False for SYSTEM while nobody is logged in and no --user was given: there are no per-user files to work on."""
+    return not is_windows_system() or bool(_windows_target)
+
+
 def user_profile_dir():
     """The Windows profile folder that per-user files belong in."""
     if is_windows_system():
@@ -249,15 +254,56 @@ def user_profile_dir():
     return os.environ.get("USERPROFILE", os.path.expanduser("~"))
 
 
+def windows_session_users():
+    """DOMAIN\\name of everyone with a Windows session, also over Remote Desktop; sessions in use come first."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Session(ctypes.Structure):
+        _fields_ = [("id", wintypes.DWORD), ("station", wintypes.LPWSTR), ("state", ctypes.c_int)]
+
+    api = ctypes.WinDLL("wtsapi32")
+    api.WTSEnumerateSessionsW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                          ctypes.POINTER(ctypes.POINTER(Session)), ctypes.POINTER(wintypes.DWORD)]
+    api.WTSQuerySessionInformationW.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                                                ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.DWORD)]
+    api.WTSFreeMemory.argtypes, api.WTSFreeMemory.restype = [ctypes.c_void_p], None
+
+    def query(session, what):
+        text, size = wintypes.LPWSTR(), wintypes.DWORD()
+        if not api.WTSQuerySessionInformationW(None, session, what, ctypes.byref(text), ctypes.byref(size)):
+            return ""
+        try:
+            return text.value or ""
+        finally:
+            api.WTSFreeMemory(text)
+
+    sessions, count = ctypes.POINTER(Session)(), wintypes.DWORD()
+    if not api.WTSEnumerateSessionsW(None, 0, 1, ctypes.byref(sessions), ctypes.byref(count)):
+        return []
+    try:
+        states = [(sessions[i].id, sessions[i].state) for i in range(count.value)]
+    finally:
+        api.WTSFreeMemory(sessions)
+    user_name, domain_name, active, disconnected = 5, 7, 0, 4         # WTS_INFO_CLASS and WTS_CONNECTSTATE_CLASS
+    return ["%s\\%s" % (query(session, domain_name), query(session, user_name))
+            for wanted in (active, disconnected) for session, state in states
+            if state == wanted and query(session, user_name)]
+
+
 def set_windows_target(user=None):
     """Find the profile folder of `user`, or of the logged-in user. Returns it, or None."""
     global _windows_target
-    script = ("$n = $env:NS_TARGET_USER; if (-not $n) { $n = (Get-CimInstance Win32_ComputerSystem).UserName }; "
-              "if ($n) { $s = (New-Object Security.Principal.NTAccount($n)).Translate("
+    if not user:
+        user = next(iter(windows_session_users()), None)
+    if not user:
+        _windows_target = None
+        return None
+    script = ("$n = $env:NS_TARGET_USER; if ($n) { $s = (New-Object Security.Principal.NTAccount($n)).Translate("
               "[Security.Principal.SecurityIdentifier]).Value; "
               "(Get-ItemProperty \"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\$s\")"
               ".ProfileImagePath }")
-    env = dict(os.environ, NS_TARGET_USER=user or "")
+    env = dict(os.environ, NS_TARGET_USER=user)
     r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                        capture_output=True, text=True, errors="replace", env=env, timeout=60)
     path = r.stdout.strip()

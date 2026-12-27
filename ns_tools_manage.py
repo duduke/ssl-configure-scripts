@@ -147,7 +147,16 @@ def _undo_curlrc():
 
 
 def _undo_hgrc():
-    path = c.hgrc_path()
+    # SYSTEM's record names every file it changed, so those can be undone while nobody is logged in
+    paths = {key[len("hgrc:"):] for key in c.load_state() if key.startswith("hgrc:")}
+    if c.has_user_profile():
+        paths.add(c.hgrc_path())
+    for path in sorted(paths):
+        for step in _undo_hgrc_file(path):
+            yield step
+
+
+def _undo_hgrc_file(path):
     text = c.read_text(path)
     key = "hgrc:" + path
     record = c.load_state().get(key)
@@ -285,8 +294,19 @@ JAVA_FETCH = """public class Fetch { public static void main(String[] a) throws 
   ((java.net.HttpURLConnection) new java.net.URL(a[0]).openConnection()).getResponseCode(); } }
 """
 
+
+def _git_control(cmd, public_only, folder):
+    """Git's command and environment for trusting only the public certificates."""
+    if c.OS == "win":                  # the Windows backend also reads the OS store, where Netskope may be
+        cmd = cmd[:1] + ["-c", "http.sslBackend=openssl"] + cmd[1:]
+    return cmd, dict(GIT_SSL_CAINFO=public_only, GIT_SSL_CAPATH=folder)
+
+
 # label, entry : the TOOLS entry it belongs to (start of its name)
 # cmd          : "{url}" is replaced by `url`, "{host}" by its host:port and "{dir}" by a temporary folder
+# more_urls    : tried in turn when Netskope does not inspect `url`
+# control      : makes the command trust only public certificates; if it still connects, the site is not inspected
+# user_file    : the setting is a file in the user's profile, which SYSTEM would look for in its own
 # reached      : output that proves an answer arrived although the command failed (no account, no such project, ...)
 CHECKS = [
     dict(label="OpenSSL", entry="OpenSSL", cmd=["openssl", "s_client", "-brief", "-verify_return_error", "-connect", "{host}"]),
@@ -295,9 +315,9 @@ CHECKS = [
          env=dict(GOFLAGS="-mod=mod", GOTOOLCHAIN="local"), reached=r"40[1-4]|410"),
     dict(label="Subversion", entry="OpenSSL", cmd=["svn", "info", "--non-interactive", "{url}"],
          url="https://svn.apache.org/repos/asf/subversion", reached=r"E170013.*Unexpected HTTP|E17000[01]|E160013|E175\d\d\d"),
-    dict(label="cURL", entry="cURL", cmd=["curl", "-sS", "-o", os.devnull, "{url}"]),
+    dict(label="cURL", entry="cURL", cmd=["curl", "-sS", "-o", os.devnull, "{url}"], user_file=True),
     dict(label="Git", entry="Git", cmd=["git", "ls-remote", "{url}", "HEAD"], url="https://github.com/git/git.git",
-         env=dict(GIT_TERMINAL_PROMPT="0"), reached=r"not found|returned error: \d+|could not read Username"),
+         more_urls=["https://gitlab.com/gitlab-org/gitlab-test.git"], control=_git_control, env=dict(GIT_TERMINAL_PROMPT="0"), reached=r"not found|returned error: \d+|could not read Username"),
     dict(label="Python Requests", entry="Python Requests", cmd=["python3", "-c", PYTHON_FETCH, "{url}"], python=True),
     dict(label="pip", entry="Python Requests", cmd=["pip", "download", "--no-deps", "--no-cache-dir", "--retries", "1",
                                                     "--disable-pip-version-check", "-d", "{dir}", "six"],
@@ -328,6 +348,7 @@ CHECKS = [
          url="https://conda.anaconda.org/netskope-verify", env=dict(CONDA_REMOTE_MAX_RETRIES="0"),
          reached=r"HTTP (404|403|401)|PackagesNotFound|UnavailableInvalidChannel"),
     dict(label="Mercurial", entry="Mercurial", cmd=["hg", "identify", "{url}"], url="https://www.mercurial-scm.org/repo/hello",
+         user_file=True,
          reached=r"HTTP Error \d+|does not appear to be an hg repo"),
     dict(label="Cargo", entry="Cargo", cmd=["cargo", "search", "--limit", "1", "serde", "--index", "sparse+{url}"],
          url="https://index.crates.io/", env=dict(CARGO_NET_RETRY="0"), reached=r"config.json not found|HTTP 40\d|got 40\d|status code 40\d|response code: 40\d"),
@@ -401,8 +422,9 @@ def find_python(env):
     return working, False
 
 
-def run_check(check, env):
-    """Run one check. Returns (label, status, detail), or None when the tool is not installed."""
+def run_check(check, env, bundle=None):
+    """Run one check. Returns (label, status, detail), or None when the tool is not installed.
+    With `bundle`, a tool that connects only counts as ok if the site it reached is not known to be left uninspected."""
     cmd = list(check["cmd"])
     if check.get("python"):
         cmd[0], has_requests = find_python(env)
@@ -410,9 +432,24 @@ def run_check(check, env):
             return check["label"], "skipped", "the requests package is not installed for %s" % cmd[0]
     if not cmd[0] or not c.find_exe(cmd[0]):
         return None
-    url = check.get("url", GENERIC_URL)
-    host = urlsplit(url)
     env = dict(env, **check.get("env", {}))
+    if check.get("user_file") and c.is_windows_system():
+        if not c.has_user_profile():
+            return check["label"], "skipped", "its setting is in a user's profile and nobody is logged in; pass --user NAME"
+        env.update(USERPROFILE=c.user_profile_dir(), CURL_HOME=c.user_profile_dir())
+    skipped = []
+    for url in [check.get("url", GENERIC_URL)] + check.get("more_urls", []):
+        row = _run_check(dict(check, cmd=cmd, url=url), env, bundle)
+        if not row or row[1] != "uninspected":
+            return row
+        skipped.append(urlsplit(url).hostname)
+    return check["label"], "unknown", "connected, but Netskope does not inspect %s here, so this proves nothing" % (
+        " or ".join(skipped))
+
+
+def _run_check(check, env, bundle):
+    cmd, url = list(check["cmd"]), check["url"]
+    host = urlsplit(url)
     folder = tempfile.mkdtemp(prefix="ns-verify-")
     try:
         if not _usable(check, env):
@@ -424,6 +461,8 @@ def run_check(check, env):
             cmd = [arg.replace(old, new) for arg in cmd]
         r = c.run(cmd, env=env, cwd=folder, timeout=90)
         status, detail = judge(r.returncode, r.stdout + "\n" + r.stderr, check.get("reached"))
+        if status == "ok" and bundle and not _site_inspected(check, cmd, env, folder, bundle):
+            status = "uninspected"
     except subprocess.TimeoutExpired:
         status, detail = "unknown", "no answer within 90 seconds"
     except OSError as e:
@@ -431,6 +470,26 @@ def run_check(check, env):
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     return check["label"], status, detail
+
+
+def _site_inspected(check, cmd, env, folder, bundle):
+    """False when the site that a check just reached is known not to be inspected."""
+    if not any("{url}" in arg or "{host}" in arg for arg in check["cmd"]):
+        return True                    # the tool chose the site itself, for example the registry it is set to use
+    if is_inspected(bundle, check["url"]) is False:
+        return False
+    if not check.get("control"):
+        return True
+    # Netskope can leave out one program and still inspect others, so this script's own connection does not settle it
+    public_only = os.path.join(folder, "public-only.pem")
+    netskope = [pem for _, pem in c.netskope_certs(bundle)]
+    c.write_text(public_only, "\n".join(p for p in c.split_pem(bundle) if not any(c.same_cert(p, n) for n in netskope)))
+    cmd, extra = check["control"](cmd, public_only, tempfile.mkdtemp(dir=folder))
+    try:
+        r = c.run(cmd, env=dict(env, **extra), cwd=folder, timeout=90)
+    except subprocess.TimeoutExpired:
+        return True
+    return judge(r.returncode, r.stdout + "\n" + r.stderr, check.get("reached"))[0] != "ok"
 
 
 def is_inspected(bundle, url=GENERIC_URL):
@@ -450,13 +509,14 @@ def is_inspected(bundle, url=GENERIC_URL):
         return None
 
 
-def verify(selected=None):
-    """Yield (label, status, detail) for the installed tools; `selected`: only those of these TOOLS entries."""
+def verify(selected=None, bundle=None):
+    """Yield (label, status, detail) for the installed tools; `selected`: only those of these TOOLS entries; `bundle`:
+    used to tell whether Netskope inspects the sites they connect to."""
     env = new_terminal_env()
     names = [t["name"] for t in c.tools_for_this_os() if selected is None or t["name"] in selected]
     for check in CHECKS:
         if any(name.startswith(check["entry"]) if check["entry"] != "Git" else name == "Git" for name in names):
-            row = run_check(check, env)
+            row = run_check(check, env, bundle)
             if row:
                 yield row
 
@@ -482,14 +542,14 @@ def report_uninstall(user=None, dry_run=False, quiet=False):
 
 def report_verify(bundle, selected=None, user=None, quiet=False):
     """Run --verify, log it and return an exit code: 0 all trusted, 1 a tool refuses the certificate, 3 some unclear."""
-    inspected = is_inspected(bundle) if bundle and c.count_certs(bundle) >= 2 else None
+    bundle = bundle if bundle and c.count_certs(bundle) >= 2 else None
+    inspected = is_inspected(bundle) if bundle else None
     if inspected is False:
-        c.log("WARNING: %s is not inspected from this machine, so the results below only show that the tools can connect, "
-              "not that they trust Netskope." % GENERIC_URL, quiet=quiet)
+        c.log("WARNING: %s is not inspected from this machine, so tools that connect prove little." % GENERIC_URL, quiet=quiet)
     elif inspected is None:
         c.log("WARNING: could not tell whether this connection is inspected.", quiet=quiet)
     rows = []
-    source = c.run_as_user(user, lambda: verify(selected)) if user else verify(selected)
+    source = c.run_as_user(user, lambda: verify(selected, bundle)) if user else verify(selected, bundle)
     for row in source:
         rows.append(row)
         c.log("[%s] %s - %s" % (row[1].upper(), row[0], row[2]), quiet=quiet)

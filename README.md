@@ -66,7 +66,8 @@ MDM agents run as root or SYSTEM, but most tools keep their settings in a person
   the logged-in user, with that user's `PATH`. Use `--user NAME` to choose the account. If nobody is logged in, the
   script changes nothing and exits `2`. Use `--user root` to configure root itself.
 * **Windows as SYSTEM:** settings become machine-wide environment variables, which apply to every user. Mercurial and
-  curl have no such variable, so their files go into the logged-in user's profile (or `--user NAME`).
+  curl have no such variable, so their files go into the profile of the logged-in user, also over Remote Desktop, or of
+  `--user NAME`. If nobody is logged in, those two fail and the rest is still done.
 * **Any other account:** the script configures the account that runs it.
 
 ## 3. Check that it works
@@ -79,9 +80,12 @@ commands hide the reason for a failure. npm, pnpm, Yarn, pip, Composer and Go us
 
 * `OK`: the tool connected. `FAIL`: it refuses the certificate. `UNKNOWN`: it got no answer for another reason, such as
   no network or a blocked site.
-* The script first checks that `https://example.com` really is inspected. If it isn't, it warns you, because every tool
-  connects then, whatever its settings.
-* `SKIPPED`: Python is installed, but its `requests` package is not.
+* A tool also connects, whatever its settings, when Netskope does not inspect the site. The script therefore checks
+  `https://example.com` first and warns you if it isn't inspected. A tool that reached such a site is `UNKNOWN`, not
+  `OK`. Git is tested by itself, because Netskope can inspect other programs and leave Git out; if GitHub isn't
+  inspected, the script tries GitLab. For gcloud and tools that use a registry, an `OK` shows only that they connect.
+* `SKIPPED`: the check could not run, because Python has no `requests` package, or because the script runs as SYSTEM and
+  has no user whose curl or Mercurial file it can check.
 * Exit codes: `0` all OK, `1` a tool refuses the certificate, `3` some tools could not be checked.
 * Not checked: WinGet, Livepatch, OCI CLI, GitLab CLI, Fastlane, Amplify, Heroku, Salesforce CLI and Shopify CLI.
 

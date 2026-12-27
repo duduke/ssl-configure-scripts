@@ -271,6 +271,12 @@ class RealTools(unittest.TestCase):
         self._yarn("yarn-berry", lambda major: major >= 2, ["yarn", "npm", "info", "zz"],
                    env=dict(YARN_NPM_REGISTRY_SERVER=self.server.url, YARN_HTTP_RETRY="0", YARN_ENABLE_TELEMETRY="0"))
 
+    SHARED_YARN = "root's Yarn 1 ignores HOME and writes to /usr/local/share; set NS_TEST_SYSTEM=1 to allow it"
+
+    @staticmethod
+    def yarn_is_shared(major):
+        return major == 1 and not WINDOWS and os.geteuid() == 0 and not SYSTEM_TESTS
+
     def _yarn(self, label, wanted, cmd, env=None):
         """CI keeps each Yarn in its own folder: NS_TEST_YARN1 / NS_TEST_YARN_BERRY put that folder first on PATH."""
         folder = os.environ.get("NS_TEST_" + label.upper().replace("-", "_"))
@@ -280,6 +286,8 @@ class RealTools(unittest.TestCase):
                                  env=clean_env(self.home)).stdout if exe else ""
         if not re.match(r"\d+\.", version) or not wanted(int(version.split(".")[0])):
             self.need(label, "no-such-tool")
+        if self.yarn_is_shared(int(version.split(".")[0])):
+            self.skipTest(self.SHARED_YARN)
         write(os.path.join(self.work, "package.json"), '{"name": "ns-test", "private": true}')
         write(os.path.join(self.work, "yarn.lock"), "")
         self.check([exe] + cmd[1:], entry("Yarn"), env=dict(env or {}, PATH=path),
@@ -321,12 +329,13 @@ class RealTools(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             for prefix in ("npm", "Yarn", "Composer", "Conda", "gcloud"):
                 tool = next(t for t in c.TOOLS if t["name"].startswith(prefix))
-                if not c.find_exe(tool["exes"][0]):
+                if not c.find_exe(tool["exes"][0]) or (prefix == "Yarn" and self.yarn_is_shared(c.yarn_major())):
                     continue
                 with self.subTest(prefix):
                     get, set_, unset = c.tool_setting(tool)
                     c.run([arg.replace("{value}", earlier) for arg in set_], cwd=self.home)
-                    self.addCleanup(c.run, unset, cwd=self.home)      # root's Yarn 1 ignores HOME
+                    # Cleanups run after the patch above has ended, so without env this would clear the real home's setting.
+                    self.addCleanup(c.run, unset, cwd=self.home, env=env)
                     self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(earlier))
                     self.configure(env, tool["name"])
                     self.configure(env, tool["name"])
@@ -341,6 +350,8 @@ class RealTools(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             if not c.find_exe("yarn") or c.yarn_major() != 1:
                 self.skipTest("Yarn 1 is not the default yarn")
+            if self.yarn_is_shared(1):
+                self.skipTest(self.SHARED_YARN)
             self.configure(env, entry("npm"), entry("Yarn"))
             self.undo(env)
             tool = next(t for t in c.TOOLS if t["name"] == entry("Yarn"))

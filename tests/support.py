@@ -10,7 +10,7 @@ MACOS = sys.platform == "darwin"
 SYSTEM_TESTS = os.environ.get("NS_TEST_SYSTEM") == "1"
 
 _LEAKY = re.compile(r"cert|ssl|_ca$|_ca_|cafile|cainfo|proxy|^npm_config|^yarn_|^cloudsdk|^java_tool|^maven_|^aws_|^conda_"
-                    r"|^node_|^netskope|^ns_|^pip_|^xdg_|^sudo_", re.I)
+                    r"|^node_|^netskope|^ns_|^pip_|^xdg_|^sudo_|^git_config|^composer_home$|^condarc$|^hgrcpath$", re.I)
 
 
 def clean_env(home, **extra):
