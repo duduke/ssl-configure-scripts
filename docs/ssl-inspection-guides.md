@@ -82,6 +82,7 @@ Some marks cover only part of a tool:
 
 - **Git** on Windows: with `GIT_SSL_CAINFO` behind Netskope, and with `schannel` in the automated tests.
 - **golang** on Windows: through the operating system certificate store.
+- **Yarn** on Linux: version 1.x behind Netskope, and version 2+ in the automated tests.
 - **SwiftPM**: with a current Swift version, through the Git setting. The `xcodebuild` command for old Xcode versions was not tested.
 - **mvn** and **Gradle**: with the certificates imported by `keytool`. The Maven options that use the operating system store were not tested.
 - **OpenAI API**: the Python library.
@@ -339,7 +340,7 @@ Git and the other version control clients.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [GitHub - “git”](#git) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
 | [GitLab cli](#gitlab-cli-glab) | ✅ | ✅ | ✅ |  |  |  | [**golang**](#golang) |
-| [Subversion - svn](#subversion-svn) | ✅ | ✅ | ✅ | ✅ | 🧪 | 🧪 | [**OpenSSL**](#openssl) |
+| [Subversion - svn](#subversion-svn) | ✅ | ✅ | ✅ | ✅ | ✅ | 🧪 | [**OpenSSL**](#openssl) |
 | [Mercurial - hg](#mercurial-hg) | ✅ | ✅ | ✅ | ✅ | ✅ | 🧪 | Its own `web.cacerts` setting |
 | [Sourcetree](#sourcetree) | ✅ | ✅ | N/A |  |  |  | [**Git**](#git), [**Mercurial**](#mercurial-hg) |
 
@@ -468,17 +469,17 @@ Language runtimes and the tools that download dependencies for them.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Python (REQUESTS)](#python-requests) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
 | [Python pip](#python-pip) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | [**REQUESTS**](#python-requests) |
-| [Conda](#conda) | ✅ | ✅ | ✅ | 🧪 | 🧪 | 🧪 |  |
+| [Conda](#conda) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 |  |
 | [NodeJS](#nodejs) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
 | [NPM](#npm) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
-| [Yarn](#yarn) | ✅ | ✅ | ✅ | 🧪 | 🧪 | 🧪 |  |
+| [Yarn](#yarn) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 |  |
 | [PNPM](#pnpm) | ✅ | ✅ | ✅ | 🧪 | ✅ | ✅ | [**NodeJS**](#nodejs), [**NPM**](#npm) |
 | [Volta](#volta) | ✅ | ✅ | ✅ |  |  | ✅ | [**NodeJS**](#nodejs) (`NODE_EXTRA_CA_CERTS`) |
-| [Ruby](#ruby) | ✅ | ✅ | ✅ | 🧪 | 🧪 | 🧪 | [**OpenSSL**](#openssl) |
-| [golang](#golang) | ✅ | ✅ | ✅ |  | 🧪 | 🧪 | [**OpenSSL**](#openssl) variable, or the OS certificate store (see the section) |
-| [Cargo](#cargo) | ✅ | ✅ | ✅ | 🧪 | 🧪 | 🧪 | [**cURL/libcURL**](#curl), [**libgit**](#git) |
+| [Ruby](#ruby) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 | [**OpenSSL**](#openssl) |
+| [golang](#golang) | ✅ | ✅ | ✅ |  | ✅ | 🧪 | [**OpenSSL**](#openssl) variable, or the OS certificate store (see the section) |
+| [Cargo](#cargo) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 | [**cURL/libcURL**](#curl), [**libgit**](#git) |
 | [SwiftPM](#swiftpm) | ✅ | N/A | N/A | 🧪 |  |  |  |
-| [Composer](#composer) | ✅ | ✅ | ✅ | 🧪 | 🧪 | 🧪 |  |
+| [Composer](#composer) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 |  |
 | [NuGet](#nuget) | ✅ | ✅ | ✅ |  | ✅ | ✅ | [**OpenSSL**](#openssl) (Linux: see the section) |
 | [JAVA Jar](#java-jar) | ✅ | ✅ | ✅ | 🧪 | ✅ | 🧪 |  |
 | [mvn](#maven-mvn) | ✅ | ✅ | ✅ | 🧪 | 🧪 | 🧪 |  |
@@ -920,9 +921,9 @@ Cloud provider CLIs, SDKs, drivers and container tooling.
 
 | Name | MacOS | Windows | Linux | MacOS Verified? | Linux Verified? | Windows Verified? | Dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [AWSCli](#aws-cli) | ✅ | ✅ | ✅ | ✅ | 🧪 | ✅ |  |
+| [AWSCli](#aws-cli) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
 | [Boto v3](#boto-v3) | ✅ | ✅ | ✅ |  |  |  | [**awscli**](#aws-cli) |
-| [gcloud CLI](#google-cloud-cli-gcloud) | ✅ | ✅ | ✅ |  | 🧪 | 🧪 |  |
+| [gcloud CLI](#google-cloud-cli-gcloud) | ✅ | ✅ | ✅ |  | ✅ | 🧪 |  |
 | [Azure azcli](#azure-cli-azcli) | ✅ | ✅ | ✅ | 🧪 | 🧪 | ✅ | [**REQUESTS**](#python-requests) |
 | [AzureStorageExplorer](#azurestorageexplorer) | ✅ | ✅ | ✅ |  | ⚙️ | ⚙️ |  |
 | [oci-cli](#oracle-cloud-cli-oci) | ✅ | ✅ | ✅ | ✅ | 🧪 | 🧪 | [**REQUESTS**](#python-requests) |
