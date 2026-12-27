@@ -743,7 +743,7 @@ Netskope certificate needs to be installed in either LocalMachine\Root or Curren
 
 - **Linux**:
 
-  According to Microsoft's documentation, .NET on Linux finds trusted root certificates through OpenSSL, including the `SSL_CERT_FILE` and `SSL_CERT_DIR` variables. Either install the certificates into the operating system trust store (see [Linux](#linux)) or follow the [**OpenSSL**](#openssl) instructions.
+  According to Microsoft's documentation, .NET on Linux finds trusted root certificates through OpenSSL, including the `SSL_CERT_FILE` and `SSL_CERT_DIR` variables. Either install the certificates into the operating system trust store (see [Linux](#linux)) or follow the [**OpenSSL**](#openssl) instructions. If a build still fails, run `dotnet build-server shutdown`: a build process that was already running keeps the old certificates.
 
 - **Mac**:
 
@@ -998,7 +998,7 @@ Browse to "/opt/netskope/"
 Select netskope-cert-bundle.pem
 ```
 
-**NOTE:** When the certificate chain contains several certificates, import all of them (both root and intermediate; the bundle contains both). Known issue: imported certificates can be silently ignored when the proxy source is set to System proxy.
+**NOTE:** When the certificate chain contains several certificates, import all of them (both root and intermediate; the bundle contains both). When you copy a file into the `certs` folder yourself, it must begin with the line `-----BEGIN CERTIFICATE-----`; files with text before it are ignored. Restart Storage Explorer afterwards. Known issue: imported certificates can be silently ignored when the proxy source is set to System proxy.
 
 Reference: [https://learn.microsoft.com/en-us/troubleshoot/azure/azure-storage/storage-explorer-troubleshooting#ssl-certificate-issues](https://learn.microsoft.com/en-us/troubleshoot/azure/azure-storage/storage-explorer-troubleshooting?toc=%2Fazure%2Fstorage%2Fqueues%2Ftoc.json&tabs=Windows#ssl-certificate-issues)
 
@@ -1059,7 +1059,7 @@ reg add "HKLM\SOFTWARE\Snowflake\Driver" /v CABundleFile /t REG_SZ /d "C:\Progra
 
   This is for driver 3.x, in a command prompt opened as administrator. Copying the bundle into the driver's `etc` folder is not enough by itself: `CABundleFile` sets which file the driver uses.
 
-**NOTE:** The configuration depends on the driver version. Linux and MacOS, driver 3.x: set `CABundleFile` to the path of `netskope-cert-bundle.pem` in `simba.snowflake.ini`. The newer 4.x driver uses a different configuration file (`sf.odbc.ini`), so check the Snowflake documentation for your driver version.
+**NOTE:** The configuration depends on the driver version. Linux and MacOS, driver 3.x: set `CABundleFile` to the path of `netskope-cert-bundle.pem` in `simba.snowflake.ini`. The newer 4.x driver uses a different configuration file (`sf.odbc.ini`) and does not use `CABundleFile` on Linux. There it reads the OS certificate store (see [Linux](#linux)) and the `SSL_CERT_FILE` variable (see [OpenSSL](#openssl)). For 4.x on Windows and MacOS, check the Snowflake documentation.
 
 Reference: <https://docs.snowflake.com/en/developer-guide/odbc/odbc-parameters>
 
@@ -1096,7 +1096,7 @@ Per Docker's documentation, the host trusts a custom CA through the operating sy
 
 - **Windows (Docker Desktop)**: open `mmc.exe`, add the **Certificates** snap-in for the Computer account (Local computer), expand **Trusted Root Certification Authorities**, right-click **Certificates**, choose **All Tasks → Import** and import the certificates. Alternatively use the browser setting **Manage certificates → Trusted Root Certification Authorities → Import**.
 - **MacOS (Docker Desktop)**: open **Keychain Access**, select **System** and the **Certificates** tab, drag the certificate in, double-click it, expand **Trust** and set **Always Trust**.
-- **Linux**: Docker's page does not give host steps and refers to the documentation of your distribution. See [Linux](#linux) for the OS store. Whether the Docker daemon must be restarted afterwards is not stated there.
+- **Linux**: Docker's page does not give host steps and refers to the documentation of your distribution. See [Linux](#linux) for the OS store. Restart the Docker daemon afterwards (for example with `sudo systemctl restart docker`), because `docker pull` keeps failing until then. A restart can stop running containers.
 
 **Images (build time)** - the example from Docker's documentation, for an Ubuntu base image (the certificate file needs the `.crt` extension):
 
@@ -1189,7 +1189,7 @@ Reference: [GoLand](https://www.jetbrains.com/help/go/settings-tools-server-cert
 
 [Android Studio](https://developer.android.com/studio) is the official integrated development environment for Google's Android operating system, built on JetBrains' IntelliJ IDEA software and designed specifically for Android development. It is available for download on Windows, macOS and Linux based operating systems.
 
-Per JetBrains' documentation, IntelliJ-based IDEs trust the operating system certificate store (Windows, macOS and Linux), so the IDE itself is normally covered by installing the Netskope certificates in the OS store (Settings → Tools → Server Certificates only changes the IDE's own list). The commands below import the certificates into the Java runtime bundled with Android Studio, which Gradle builds started from the IDE use.
+Per JetBrains' documentation, IntelliJ-based IDEs trust the operating system certificate store (Windows, macOS and Linux), so the IDE itself is normally covered by installing the Netskope certificates in the OS store (Settings → Tools → Server Certificates only changes the IDE's own list). Gradle builds started from the IDE use the Java runtime bundled with Android Studio, which has its own list of trusted certificates. The commands below add the Netskope certificates for those builds.
 
 - **Windows**:
 
@@ -1202,14 +1202,26 @@ keytool -import -trustcacerts -file C:\ProgramData\Netskope\STAgent\download\nsi
 
 - **Mac**:
 
+  Do not import into the Java runtime inside the application: that breaks the application's code signature. Make a copy of its `cacerts` file, import the certificates into the copy, and point Gradle at it:
+
+```bash
+mkdir -p ~/.gradle
+cp /Applications/Android\ Studio.app/Contents/jbr/Contents/Home/lib/security/cacerts ~/.gradle/netskope-truststore.jks
+chmod u+w ~/.gradle/netskope-truststore.jks
+keytool -import -trustcacerts -file /Library/Application\ Support/Netskope/STAgent/data/nsroot.pem -alias custom-Root-CA -keystore ~/.gradle/netskope-truststore.jks
+keytool -import -trustcacerts -file /Library/Application\ Support/Netskope/STAgent/data/nsintermediate.pem -alias custom-Intermediate-CA -keystore ~/.gradle/netskope-truststore.jks
+```
+
+  Then add these lines to `~/.gradle/gradle.properties`, with your own user name. They apply to all of your Gradle builds:
+
 ```none
-keytool -import -trustcacerts -file /Library/Application\ Support/Netskope/STAgent/data/nsroot.pem -alias custom-Root-CA -keystore /Applications/Android\ Studio.app/Contents/jbr/Contents/Home/lib/security/cacerts
-keytool -import -trustcacerts -file /Library/Application\ Support/Netskope/STAgent/data/nsintermediate.pem -alias custom-Intermediate-CA -keystore /Applications/Android\ Studio.app/Contents/jbr/Contents/Home/lib/security/cacerts
+systemProp.javax.net.ssl.trustStore=/Users/<username>/.gradle/netskope-truststore.jks
+systemProp.javax.net.ssl.trustStorePassword=changeit
 ```
 
 NOTE: `keytool` imports one certificate per command, so import the Netskope Root (`nsroot.pem`) and Intermediate (`nsintermediate.pem`) certificates as two separate files, each with its own alias. These are the files downloaded in the Certificate Bundle section. The commands ask for the keystore password. The default password of a JDK `cacerts` keystore is "changeit"; check it on your machine, because a managed installation may use another one.
 
-NOTE: Current Android Studio versions bundle the runtime in the `jbr` folder. Older versions used `jre` (Windows: `...\Android Studio\jre\bin`, keystore `..\lib\security\cacerts`). The Windows `jbr` path above was not tested; check that the folder exists on your installation.
+NOTE: Current Android Studio versions bundle the runtime in the `jbr` folder. Older versions used `jre` (Windows: `...\Android Studio\jre\bin`, keystore `..\lib\security\cacerts`). The Windows `jbr` path above was not tested; check that the folder exists on your installation. On Windows, an Android Studio update can replace the runtime, so the import may have to be repeated.
 
 Reference: [https://docs.oracle.com/javase/8/docs/technotes/tools/unix/keytool.html#keytool\_option\_importcert](https://docs.oracle.com/javase/8/docs/technotes/tools/unix/keytool.html#keytool_option_importcert)  , <https://www.jetbrains.com/help/idea/ssl-certificates.html> , <https://sanaebadi97.medium.com/solve-the-certificate-error-in-android-studio-5773551e97f3>
 
@@ -1224,6 +1236,8 @@ Cursor Agent support requires the Cursor IDE v0.50.x and modifying the following
     - `Http: Fetch Additional Support (Applies to all profiles)`
 
 Cursor's documentation also recommends setting `NODE_EXTRA_CA_CERTS` when a proxy performs SSL inspection (see [NodeJS](#nodejs)). If streaming still fails, set HTTP Compatibility Mode to HTTP/1.1 (Settings → Network → HTTP Compatibility Mode, or `cursor.general.disableHttp2` in settings.json).
+
+**NOTE:** These settings may not be enough. The vendor recommends excluding Cursor's domains from SSL inspection, because streaming responses can stall otherwise, and says that it uses certificate pinning for critical services. To exclude them, create an SSL Do Not Decrypt policy for the domains in its [network configuration page](https://docs.grok.com/build/agents-window/enterprise/network-configuration.md), such as `*.cursor.sh`, `*.cursor.com` and `marketplace.cursorapi.com`.
 
 Reference: <https://docs.cursor.com/troubleshooting/common-issues> , <https://forum.cursor.com/t/add-authorized-certificates-to-cursor/21765/4>
 
