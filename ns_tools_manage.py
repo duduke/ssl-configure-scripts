@@ -33,7 +33,7 @@ class Step:
 
 def _unrecorded(name, what, value):
     """A row for a setting that points at the installed bundle although this script has no record of making it."""
-    if c.same_value(value, os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)):
+    if any(c.same_value(value, path) for path in c.bundle_paths()):
         yield Step(name, "%s points at the bundle, but this script has no record of setting it; remove it by hand if you "
                          "no longer want it" % what, None)
 
@@ -656,8 +656,7 @@ def report_uninstall(user=None, dry_run=False, quiet=False):
         c.log("Nothing to undo.", quiet=quiet)
     elif not dry_run:
         c.log("Uninstall finished: %d undone, %d failed." % (undone, failed), quiet=quiet)
-    bundle = os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)
-    if os.path.exists(bundle):
+    for bundle in [path for path in c.bundle_paths() if os.path.exists(path)]:
         c.log("The bundle stays at %s, because other accounts may use it. Delete it if none do." % bundle, quiet=quiet)
     if c.find_exe("canonical-livepatch"):
         c.log("Ubuntu Livepatch keeps its ca-certs setting. Change it by hand if you set it.", quiet=quiet)

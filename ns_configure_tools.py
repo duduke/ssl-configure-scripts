@@ -304,9 +304,7 @@ def manage(args):
         if not args.all and not yes("Undo the settings this script made? (--uninstall --dry-run lists them)", False):
             return 0
         return m.report_uninstall(sudo_user())
-    installed = os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)
-    bundle = args.bundle or (installed if os.path.exists(installed) else c.BUNDLE_LOCAL)
-    return m.report_verify(bundle, None if args.all else saved_config().get("selected"), sudo_user())
+    return m.report_verify(args.bundle or c.installed_bundle(), None if args.all else saved_config().get("selected"), sudo_user())
 
 
 def configure(args):
@@ -338,7 +336,7 @@ def configure(args):
         if args.all or yes("Configure %s?" % t["name"]):
             selected.append(t)
 
-    # install bundle to the standard Netskope location
+    # install the bundle where it can stay
     installed = src if args.dry_run else c.install_bundle(src)
     print("\nBundle location used for configuration: %s" % installed)
 

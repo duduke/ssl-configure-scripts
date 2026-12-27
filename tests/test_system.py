@@ -101,6 +101,42 @@ class DeployAsRoot(SystemTest):
         self.assertEqual(set(read(os.path.join(home, "ran-as")).split()), {account.pw_name})
 
 
+class MachineFolder(SystemTest):
+    """The shared folder for the bundle, when somebody without administrator rights was there first."""
+
+    def test_only_administrators_can_change_it(self):
+        folder = c.MACHINE_BUNDLE_DIR
+        if os.path.exists(folder):
+            self.skipTest("%s already exists" % folder)
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        own = write(os.path.join(folder, "netskope-cert-bundle-tools.pem"), "planted")
+        if WINDOWS:
+            for path in (folder, own):
+                subprocess.run(["icacls", path, "/grant", "*S-1-1-0:F"], check=True, stdout=subprocess.DEVNULL)
+        else:
+            for path in (folder, own):
+                os.chmod(path, 0o777)
+                os.chown(path, 12345, 12345)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("NS_BUNDLE_DIR", None)
+            self.assertEqual(c.install_bundle(self.pki.bundle), own)
+        self.assertEqual(read(own), read(self.pki.bundle))
+        for path in (folder, own):
+            if WINDOWS:
+                script = ("$a = Get-Acl -LiteralPath $env:NS_PATH; $sid = [Security.Principal.SecurityIdentifier]; "
+                          "$a.GetOwner($sid).Value; $a.GetAccessRules($true, $true, $sid) | "
+                          "% { $_.IdentityReference.Value + ' ' + $_.FileSystemRights }")
+                r = subprocess.run(["powershell", "-NoProfile", "-Command", script], env=dict(os.environ, NS_PATH=path),
+                                   stdout=subprocess.PIPE, text=True, check=True)
+                owner, *rules = r.stdout.splitlines()
+                self.assertIn(owner, ("S-1-5-32-544", "S-1-5-18"), r.stdout)
+                self.assertEqual(sorted(rules), ["S-1-5-18 FullControl", "S-1-5-32-544 FullControl",
+                                                 "S-1-5-32-545 ReadAndExecute, Synchronize"], r.stdout)
+            else:
+                info = os.stat(path)
+                self.assertEqual((info.st_uid, info.st_gid, info.st_mode & 0o7777), (0, 0, 0o755 if path == folder else 0o644))
+
+
 @unittest.skipIf(WINDOWS or MACOS, "Linux only")
 class LinuxStore(SystemTest):
     def test_os_store(self):
@@ -322,14 +358,22 @@ class WindowsMachine(SystemTest):
         for var in expected:
             self.addCleanup(subprocess.run, ["reg", "delete", key, "/v", var, "/f"], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
+        # one of the settings was made by an earlier version, in the folder that it used
+        earlier, state = (os.path.join(c.EARLIER_BUNDLE_DIR, name) for name in (c.BUNDLE_NAME, "ns_tools_state.json"))
+        self.addCleanup(shutil.rmtree, c.EARLIER_BUNDLE_DIR, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, c.MACHINE_BUNDLE_DIR, ignore_errors=True)
+        write(state, json.dumps({"env:GIT_SSL_CAINFO": dict(previous=r"C:\mine.pem", applied=earlier, type=1)}))
+        subprocess.run(["reg", "add", key, "/v", "GIT_SSL_CAINFO", "/d", earlier, "/f"], check=True, stdout=subprocess.DEVNULL)
         self.assertEqual(self.run_as_system(folder), "0", read(os.path.join(folder, "ns_tools.log")))
         machine = subprocess.run(["reg", "query", key], stdout=subprocess.PIPE, text=True).stdout
         for var in expected:
-            self.assertRegex(machine, r"(?i)\b%s\s+REG_\w+\s+.*netskope-cert-bundle\.pem" % re.escape(var))
+            self.assertRegex(machine, r"(?i)\b%s\s+REG_\w+\s+C:\\Netskope\\netskope-cert-bundle\.pem" % re.escape(var))
         self.assertIn("cacerts", read(hgrc))
         self.assertEqual(self.run_as_system(folder, "--uninstall", user=None), "0", read(os.path.join(folder, "ns_tools.log")))
         machine = subprocess.run(["reg", "query", key], stdout=subprocess.PIPE, text=True).stdout
         self.assertNotIn("netskope-cert-bundle.pem", machine)
+        self.assertRegex(machine, r"GIT_SSL_CAINFO\s+REG_SZ\s+C:\\mine\.pem")
+        self.assertFalse(os.path.exists(state))
         self.assertFalse(os.path.exists(hgrc))
 
     def run_as_system(self, folder, *args, user=os.environ.get("USERNAME")):

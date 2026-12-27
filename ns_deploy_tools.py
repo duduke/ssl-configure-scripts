@@ -57,8 +57,7 @@ def manage(args):
             selected = json.load(f).get("selected")
     except (OSError, ValueError, AttributeError):
         selected = None                                     # no config: check every tool that is installed
-    installed = os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)
-    return m.report_verify(args.bundle or (installed if os.path.exists(installed) else c.BUNDLE_LOCAL), selected, user, quiet=True)
+    return m.report_verify(args.bundle or c.installed_bundle(), selected, user, quiet=True)
 
 
 def main():

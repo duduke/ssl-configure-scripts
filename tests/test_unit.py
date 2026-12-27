@@ -297,6 +297,127 @@ class Dispatch(Base):
         self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), 0o644)
 
 
+class BundleFolder(Base):
+    """Where the bundle goes when NS_BUNDLE_DIR does not say so."""
+
+    def setUp(self):
+        super().setUp()
+        del os.environ["NS_BUNDLE_DIR"]
+        self.machine, self.earlier = os.path.join(self.home, "machine"), os.path.join(self.home, "earlier")
+        self.admin, self.locked = True, []
+        for name, value in (("MACHINE_BUNDLE_DIR", self.machine), ("EARLIER_BUNDLE_DIR", self.earlier),
+                            ("is_admin", lambda: self.admin), ("_admin_only", self.locked.append)):
+            patcher = mock.patch.object(c, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.usual, self.other = (os.path.join(self.machine, name) for name in (c.BUNDLE_NAME, c.OTHER_BUNDLE_NAME))
+
+    def install(self, src):
+        return self.quiet(c.install_bundle, src)
+
+    def test_administrators_use_the_shared_folder_and_protect_it(self):
+        for pki in (self.pki, self.rotated):
+            self.assertEqual(self.install(pki.bundle), self.usual)
+            self.assertEqual(read(self.usual), read(pki.bundle))
+        self.assertEqual(self.locked, [self.machine] * 2)
+        self.assertEqual(sorted(os.listdir(self.machine)), sorted([c.BUNDLE_NAME, c.BUNDLE_RECORD]))
+
+    def test_others_use_their_home_folder(self):
+        self.admin = False
+        dest = self.install(self.pki.bundle)
+        self.assertEqual(dest, os.path.join(self.home, ".netskope-dev-tools", c.BUNDLE_NAME))
+        self.assertFalse(os.path.exists(self.machine))
+        self.assertEqual(self.locked, [])
+
+    def test_a_file_of_somebody_else_is_left_alone(self):
+        write(self.usual, "mine")
+        with mock.patch.object(c, "OS", "win"):
+            for pki in (self.pki, self.rotated):
+                self.assertEqual(self.install(pki.bundle), self.other)
+                self.assertEqual(read(self.other), read(pki.bundle))
+        self.assertEqual(read(self.usual), "mine")
+
+    def test_a_file_changed_after_the_script_is_left_alone(self):
+        self.install(self.pki.bundle)
+        write(self.usual, "mine")
+        write(self.usual + ".old", "from an earlier version")
+        self.assertEqual(self.install(self.pki.bundle), self.other)
+        self.assertEqual(read(self.usual), "mine")
+
+    def test_linux_replaces_the_file_of_an_earlier_version_and_keeps_a_copy(self):
+        write(self.usual, "earlier")
+        with mock.patch.object(c, "OS", "linux"):
+            self.assertEqual(self.install(self.pki.bundle), self.usual)
+            self.assertEqual(self.install(self.rotated.bundle), self.usual)
+        self.assertEqual(read(self.usual), read(self.rotated.bundle))
+        self.assertEqual(read(self.usual + ".old"), "earlier")
+
+    def test_a_bundle_already_in_the_folder_is_used_as_it_is(self):
+        write(self.usual, read(self.pki.bundle))
+        self.assertEqual(self.install(self.usual), self.usual)
+        self.assertEqual(os.listdir(self.machine), [c.BUNDLE_NAME])
+        self.assertEqual(self.locked, [self.machine, self.usual])
+
+    @unittest.skipIf(WINDOWS, "creating links needs extra rights")
+    def test_links_are_not_followed(self):
+        target = os.path.join(self.home, "target")
+        os.mkdir(target)
+        os.symlink(target, self.machine)
+        self.assertEqual(self.install(self.pki.bundle), self.pki.bundle)
+        self.assertIn("is a link", self.output)
+        self.assertEqual((os.listdir(target), self.locked), ([], []))
+        os.unlink(self.machine)
+        os.mkdir(self.machine)
+        write(os.path.join(target, "precious"), "x")
+        os.symlink(os.path.join(target, "precious"), os.path.join(self.machine, c.BUNDLE_RECORD))
+        self.install(self.pki.bundle)
+        self.assertEqual(read(os.path.join(target, "precious")), "x")
+
+    def test_settings_move_from_the_earlier_folder_and_can_be_undone(self):
+        earlier = write(os.path.join(self.earlier, c.BUNDLE_NAME), read(self.pki.bundle))
+        write(c.hgrc_path(), "[web]\ncacerts = /mine.pem\n")
+        c.hgrc_configure(earlier)                                       # what the earlier version did
+        c.hgrc_configure(self.install(self.pki.bundle))
+        self.assertEqual(c.hgrc_value(read(c.hgrc_path())), self.usual)
+        self.assertEqual([step.run()[1] for step in m._undo_hgrc()], ["undone"])
+        self.assertEqual(read(c.hgrc_path()), "[web]\ncacerts = /mine.pem\n")
+
+    def test_undo_does_not_go_back_to_a_folder_that_is_closed(self):
+        earlier = os.path.join(self.earlier, c.BUNDLE_NAME)
+        for readable in (True, False):
+            with self.subTest(readable=readable):
+                write(earlier, read(self.pki.bundle)) if readable else os.unlink(earlier)
+                write(c.hgrc_path(), "[web]\ncacerts = %s\n" % earlier)     # and no record of who set it
+                self.assertEqual([step.run()[1] for step in m._undo_hgrc()], ["kept"])
+                c.hgrc_configure(self.install(self.pki.bundle))
+                self.assertEqual([step.run()[1] for step in m._undo_hgrc()], ["undone"])
+                self.assertEqual(c.hgrc_value(c.read_text(c.hgrc_path())), earlier if readable else None)
+
+    def test_verify_uses_the_newest_bundle(self):
+        self.assertEqual(c.installed_bundle(), c.BUNDLE_LOCAL)
+        earlier = write(os.path.join(self.earlier, c.BUNDLE_NAME), read(self.pki.bundle))
+        os.utime(earlier, (1, 1))
+        self.assertEqual(c.installed_bundle(), earlier)
+        self.install(self.pki.bundle)
+        self.assertEqual(c.installed_bundle(), self.usual)
+
+    def test_system_finds_the_values_that_an_earlier_version_saved(self):
+        old = os.path.join(self.earlier, "ns_tools_state.json")
+        programs = os.path.join(self.home, "Program Files")
+        with mock.patch.object(c, "is_windows_system", return_value=True), mock.patch.dict(os.environ, ProgramW6432=programs):
+            for protected in (False, True):
+                with self.subTest(protected=protected):
+                    write(old, json.dumps({"env:X": dict(previous="a", applied="b")}))
+                    state = c.load_state()
+                    self.assertEqual(state["env:X"]["previous"], "a")
+                    c.save_state(state)
+                    self.assertTrue(c.state_file().startswith(programs))
+                    with mock.patch.object(c.os, "unlink", side_effect=PermissionError) if protected else contextlib.nullcontext():
+                        c.save_state({})
+                    self.assertEqual(c.load_state(), {})
+                    self.assertEqual(os.path.exists(old), protected)
+
+
 class JavaRotation(Base):
     def setUp(self):
         super().setUp()

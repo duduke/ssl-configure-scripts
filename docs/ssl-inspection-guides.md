@@ -78,6 +78,8 @@ How to read the tables: ✅ means instructions exist for that operating system, 
 - ⚙️ tested behind Netskope with the configure scripts only, which use a different method than the manual steps in this guide. The manual steps were not tested.
 - Empty: not tested, or not tested successfully.
 
+The marks for Windows and MacOS are from before December 2026, when this guide still kept the certificates in the Netskope Client's own folders. The settings are the same, but the commands were not repeated behind Netskope with the new paths.
+
 Some marks cover only part of a tool:
 
 - **Git** on Windows: with `GIT_SSL_CAINFO` behind Netskope, and with `schannel` in the automated tests.
@@ -124,16 +126,12 @@ Using the certificate bundle is required to support both Netskope SSL inspection
 2. Go to **Settings → Manage → Certificates**.
 3. Open the **Signing CA** tab.
 4. Locate the Netskope certificate and click the download icons to download both the **Root** certificate and the **Intermediate** certificate.
-5. Save them in the same folder as the certificate bundle used by the tool entries below:  
-Windows: `C:\ProgramData\Netskope\STAgent\download\`  
-MacOS: `/Library/Application Support/Netskope/STAgent/data/`   
-Linux: `/opt/netskope/`   
-for example as `nsroot.pem` and `nsintermediate.pem`.   
+5. Save them in one folder that you can write to, such as Downloads, as `nsroot.pem` and `nsintermediate.pem`.   
 NOTE: If the files were downloaded in a different format, convert them to PEM first.
 
 ### Step 2 - Download the public CA bundle
 
-The Netskope certificates alone are not enough, because traffic that is bypassed from SSL inspection is signed by the public CAs. Download the Mozilla CA bundle from <https://curl.se/ca/cacert.pem> and save it in the same folder.
+The Netskope certificates alone are not enough, because traffic that is bypassed from SSL inspection is signed by the public CAs. Download the Mozilla CA bundle from <https://curl.se/ca/cacert.pem> and save it in the same folder, as `cacert.pem`.
 
 ### Step 3 - Combine everything into one bundle
 
@@ -163,7 +161,38 @@ cat nsintermediate.pem nsroot.pem cacert.pem > netskope-cert-bundle.pem
 cat nsintermediate.pem <(echo) nsroot.pem <(echo) cacert.pem > netskope-cert-bundle.pem
 ```
 
-### Step 4 - Verify the bundle
+### Step 4 - Copy the files to a permanent folder
+
+The tool entries below expect the files in this folder:
+
+| Windows | MacOS | Linux |
+| --- | --- | --- |
+| `C:\Netskope` | `/opt/netskope` | `/opt/netskope` |
+
+**NOTE:** Earlier versions of this guide used the Netskope Client's own folders, `C:\ProgramData\Netskope\STAgent\download` on Windows and `/Library/Application Support/Netskope/STAgent/data` on MacOS. Recent Netskope Client versions protect those folders by default. If you followed the earlier guide, do this step and repeat the commands for your tools with the new paths.
+
+Run these commands in the folder with the files. Whoever can change the bundle decides which certificates your tools trust, so only administrators should be able to write there.
+
+**Windows (cmd, as Administrator)**. By default every user can add files to a new folder on `C:`, and the `icacls` command prevents that. The three codes stand for Administrators, SYSTEM and Users:
+
+```none
+mkdir C:\Netskope
+icacls C:\Netskope /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX
+copy nsroot.pem C:\Netskope
+copy nsintermediate.pem C:\Netskope
+copy netskope-cert-bundle.pem C:\Netskope
+```
+
+**MacOS and Linux**:
+
+```bash
+sudo mkdir -p /opt/netskope
+sudo cp nsroot.pem nsintermediate.pem netskope-cert-bundle.pem /opt/netskope/
+sudo chmod 755 /opt/netskope
+sudo chmod 644 /opt/netskope/*.pem
+```
+
+### Step 5 - Verify the bundle
 
 Check that the bundle contains the Netskope certificates, for example by counting the certificates in the file:
 
@@ -198,13 +227,13 @@ The OpenSSL backend is used by other tools and libraries (such as [**Ruby**](#ru
 - **Windows**:
 
 ```bash
-setx SSL_CERT_FILE C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+setx SSL_CERT_FILE C:\Netskope\netskope-cert-bundle.pem
 ```
 
 - **Mac**:
 
 ```bash
-export SSL_CERT_FILE=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+export SSL_CERT_FILE=/opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -232,7 +261,7 @@ echo --ssl-revoke-best-effort>> "%USERPROFILE%\.curlrc"
 - **Mac**:
 
 ```none
-export SSL_CERT_FILE=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+export SSL_CERT_FILE=/opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -354,7 +383,7 @@ The “git” cli tool used to access GitHub repositories has a different behavi
 Git Ver \<2.14:
 
 ```none
-setx GIT_SSL_CAINFO C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+setx GIT_SSL_CAINFO C:\Netskope\netskope-cert-bundle.pem
 ```
 
 Git Ver \>2.14:
@@ -369,7 +398,7 @@ This setting, can also be controlled during the installation of Git on Windows.
 - **Mac**:
 
 ```bash
-export GIT_SSL_CAINFO=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+export GIT_SSL_CAINFO=/opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -409,14 +438,14 @@ Mercurial is a distributed revision control tool for software developers. It is 
 
 ```none
 [web]
-cacerts = C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+cacerts = C:\Netskope\netskope-cert-bundle.pem
 ```
 
 **Mac:**
 
 ```none
 [web]
-cacerts = /Library/Application Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+cacerts = /opt/netskope/netskope-cert-bundle.pem
 ```
 
 **Linux:**
@@ -494,13 +523,13 @@ Due to the popularity of Python and the Requests library, it is used by many dev
 - **Windows**:
 
 ```none
-setx REQUESTS_CA_BUNDLE C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+setx REQUESTS_CA_BUNDLE C:\Netskope\netskope-cert-bundle.pem
 ```
 
 - **Mac**:
 
 ```none
-export REQUESTS_CA_BUNDLE=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+export REQUESTS_CA_BUNDLE=/opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -530,13 +559,13 @@ Conda can be configured to use the Netskope certificate bundle (on any OS). The 
 - **Windows**:
 
 ```none
-conda config --set ssl_verify "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem"
+conda config --set ssl_verify "C:\Netskope\netskope-cert-bundle.pem"
 ```
 
 - **Mac**:
 
 ```none
-conda config --set ssl_verify "/Library/Application Support/Netskope/STAgent/data/netskope-cert-bundle.pem"
+conda config --set ssl_verify "/opt/netskope/netskope-cert-bundle.pem"
 ```
 
 - **Linux**:
@@ -562,13 +591,13 @@ Reference: <https://docs.conda.io/projects/conda/en/latest/user-guide/troublesho
 - **Windows**:
 
 ```none
-setx NODE_EXTRA_CA_CERTS C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+setx NODE_EXTRA_CA_CERTS C:\Netskope\netskope-cert-bundle.pem
 ```
 
 - **Mac**:
 
 ```none
-export NODE_EXTRA_CA_CERTS=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+export NODE_EXTRA_CA_CERTS=/opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -604,13 +633,13 @@ Reference: [https://nodejs.org/api/cli.html#node\_extra\_ca\_certsfile](https://
 - **Windows**:
 
 ```none
-npm config set cafile C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+npm config set cafile C:\Netskope\netskope-cert-bundle.pem
 ```
 
 - **Mac**:
 
 ```none
-npm config set cafile /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+npm config set cafile /opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -632,13 +661,13 @@ The setting depends on the Yarn version.
 **Windows**:
 
 ```none
-yarn config set --home httpsCaFilePath "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem"
+yarn config set --home httpsCaFilePath "C:\Netskope\netskope-cert-bundle.pem"
 ```
 
 **Mac**:
 
 ```bash
-yarn config set --home httpsCaFilePath /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+yarn config set --home httpsCaFilePath /opt/netskope/netskope-cert-bundle.pem
 ```
 
 **Linux**:
@@ -652,13 +681,13 @@ bash -c "yarn config set --home httpsCaFilePath /opt/netskope/netskope-cert-bund
 **Windows**:
 
 ```none
-yarn config set cafile "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem"
+yarn config set cafile "C:\Netskope\netskope-cert-bundle.pem"
 ```
 
 **Mac**:
 
 ```bash
-yarn config set cafile /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+yarn config set cafile /opt/netskope/netskope-cert-bundle.pem
 ```
 
 **Linux**:
@@ -709,14 +738,14 @@ Cargo is the [Rust](https://www.rust-lang.org/) [*package manager*](https://doc.
 - **Windows**: also turn off Cargo's certificate revocation check. It fails on inspection certificates that carry no revocation address, even when they are trusted:
 
 ```none
-setx CARGO_HTTP_CAINFO C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+setx CARGO_HTTP_CAINFO C:\Netskope\netskope-cert-bundle.pem
 setx CARGO_HTTP_CHECK_REVOKE false
 ```
 
 - **Mac**:
 
 ```bash
-export CARGO_HTTP_CAINFO=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+export CARGO_HTTP_CAINFO=/opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -754,13 +783,13 @@ Reference: <https://forums.swift.org/t/xcode-not-follows-system-proxy-settings-t
 - **Windows**:
 
 ```none
-composer config --global cafile "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem"
+composer config --global cafile "C:\Netskope\netskope-cert-bundle.pem"
 ```
 
 - **Mac**:
 
 ```none
-bash -c "composer config --global cafile /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem"
+bash -c "composer config --global cafile /opt/netskope/netskope-cert-bundle.pem"
 ```
 
 - **Linux**:
@@ -802,15 +831,15 @@ Java is a high-level, class-based, object-oriented programming language that is 
 - **Windows**:
 
 ```none
-%JAVA_HOME%\bin\keytool -import -alias netskope-root -keystore "%JAVA_HOME%\lib\security\cacerts" -file "C:\ProgramData\Netskope\STAgent\download\nsroot.pem" -trustcacerts
-%JAVA_HOME%\bin\keytool -import -alias netskope-intermediate -keystore "%JAVA_HOME%\lib\security\cacerts" -file "C:\ProgramData\Netskope\STAgent\download\nsintermediate.pem" -trustcacerts
+%JAVA_HOME%\bin\keytool -import -alias netskope-root -keystore "%JAVA_HOME%\lib\security\cacerts" -file "C:\Netskope\nsroot.pem" -trustcacerts
+%JAVA_HOME%\bin\keytool -import -alias netskope-intermediate -keystore "%JAVA_HOME%\lib\security\cacerts" -file "C:\Netskope\nsintermediate.pem" -trustcacerts
 ```
 
 - **Mac**:
 
 ```bash
-$JAVA_HOME/bin/keytool -import -alias netskope-root -keystore $JAVA_HOME/lib/security/cacerts -file /Library/Application\ Support/Netskope/STAgent/data/nsroot.pem -trustcacerts
-$JAVA_HOME/bin/keytool -import -alias netskope-intermediate -keystore $JAVA_HOME/lib/security/cacerts -file /Library/Application\ Support/Netskope/STAgent/data/nsintermediate.pem -trustcacerts
+$JAVA_HOME/bin/keytool -import -alias netskope-root -keystore $JAVA_HOME/lib/security/cacerts -file /opt/netskope/nsroot.pem -trustcacerts
+$JAVA_HOME/bin/keytool -import -alias netskope-intermediate -keystore $JAVA_HOME/lib/security/cacerts -file /opt/netskope/nsintermediate.pem -trustcacerts
 ```
 
 - **Linux**:
@@ -943,13 +972,13 @@ Cloud provider CLIs, SDKs, drivers and container tooling.
 - **Windows**:
 
 ```none
-setx AWS_CA_BUNDLE C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+setx AWS_CA_BUNDLE C:\Netskope\netskope-cert-bundle.pem
 ```
 
 - **Mac**:
 
 ```none
-export AWS_CA_BUNDLE=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+export AWS_CA_BUNDLE=/opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -975,13 +1004,13 @@ Reference: <https://boto3.amazonaws.com/v1/documentation/api/latest/guide/config
 - **Windows**:
 
 ```none
-gcloud config set core/custom_ca_certs_file C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
+gcloud config set core/custom_ca_certs_file C:\Netskope\netskope-cert-bundle.pem
 ```
 
 - **Mac**:
 
 ```none
-gcloud config set core/custom_ca_certs_file /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+gcloud config set core/custom_ca_certs_file /opt/netskope/netskope-cert-bundle.pem
 ```
 
 - **Linux**:
@@ -1013,7 +1042,7 @@ Easily manage the contents of your storage account with [Azure Storage Explorer]
 ```none
 Open the AzureStorageExplorer App
 Click on Edit | SSL Certificates | Import Certificates
-Browse to "C:\ProgramData\Netskope\STAgent\download\"
+Browse to "C:\Netskope\"
 Select netskope-cert-bundle.pem
 ```
 
@@ -1022,14 +1051,14 @@ Select netskope-cert-bundle.pem
 ```none
 Open the AzureStorageExplorer App
 Click on Edit | SSL Certificates | Import Certificates
-Browse to "/Library/Application\ Support/Netskope/STAgent/data"
+Browse to "/opt/netskope/" (Finder hides /opt: press Cmd+Shift+G and type the path)
 Select netskope-cert-bundle.pem
 ```
 
 or:
 
 ```none
-cp "/Library/Application Support/Netskope/STAgent/data/netskope-cert-bundle.pem" "$HOME/Library/Application Support/StorageExplorer/certs"
+cp /opt/netskope/netskope-cert-bundle.pem "$HOME/Library/Application Support/StorageExplorer/certs"
 Restart Azure Storage Explorer
 ```
 
@@ -1098,7 +1127,7 @@ Snowflake provides a driver for connecting to Snowflake using ODBC-based client 
 - **Windows**:
 
 ```none
-reg add "HKLM\SOFTWARE\Snowflake\Driver" /v CABundleFile /t REG_SZ /d "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem" /f
+reg add "HKLM\SOFTWARE\Snowflake\Driver" /v CABundleFile /t REG_SZ /d "C:\Netskope\netskope-cert-bundle.pem" /f
 ```
 
   This is for driver 3.x, in a command prompt opened as administrator. Copying the bundle into the driver's `etc` folder is not enough by itself: `CABundleFile` sets which file the driver uses.
@@ -1203,7 +1232,7 @@ They share the same instructions:
 ```none
 Open the App
 Goto File | Settings | Tools | Server Certificates
-Click + to add a new certificate and browse to "C:\ProgramData\Netskope\STAgent\download\"
+Click + to add a new certificate and browse to "C:\Netskope\"
 Import nsroot.pem and nsintermediate.pem
 ```
 
@@ -1212,7 +1241,7 @@ Import nsroot.pem and nsintermediate.pem
 ```none
 Open the App
 Click on PyCharm | Settings | Tools | Server Certificates
-Click + to add a new certificate and navigate to: Library | Application Support | Netskope | STAgent | data
+Click + to add a new certificate and browse to "/opt/netskope/" (Finder hides /opt: press Cmd+Shift+G and type the path)
 Import nsroot.pem and nsintermediate.pem
 ```
 
@@ -1240,8 +1269,8 @@ Per JetBrains' documentation, IntelliJ-based IDEs trust the operating system cer
 ```none
 Open CMD as Administrator
 cd "C:\Program Files\Android\Android Studio\jbr\bin"
-keytool -import -trustcacerts -file C:\ProgramData\Netskope\STAgent\download\nsroot.pem -alias custom-Root-CA -keystore ..\lib\security\cacerts
-keytool -import -trustcacerts -file C:\ProgramData\Netskope\STAgent\download\nsintermediate.pem -alias custom-Intermediate-CA -keystore ..\lib\security\cacerts
+keytool -import -trustcacerts -file C:\Netskope\nsroot.pem -alias custom-Root-CA -keystore ..\lib\security\cacerts
+keytool -import -trustcacerts -file C:\Netskope\nsintermediate.pem -alias custom-Intermediate-CA -keystore ..\lib\security\cacerts
 ```
 
 - **Mac**:
@@ -1252,8 +1281,8 @@ keytool -import -trustcacerts -file C:\ProgramData\Netskope\STAgent\download\nsi
 mkdir -p ~/.gradle
 cp /Applications/Android\ Studio.app/Contents/jbr/Contents/Home/lib/security/cacerts ~/.gradle/netskope-truststore.jks
 chmod u+w ~/.gradle/netskope-truststore.jks
-keytool -import -trustcacerts -file /Library/Application\ Support/Netskope/STAgent/data/nsroot.pem -alias custom-Root-CA -keystore ~/.gradle/netskope-truststore.jks
-keytool -import -trustcacerts -file /Library/Application\ Support/Netskope/STAgent/data/nsintermediate.pem -alias custom-Intermediate-CA -keystore ~/.gradle/netskope-truststore.jks
+keytool -import -trustcacerts -file /opt/netskope/nsroot.pem -alias custom-Root-CA -keystore ~/.gradle/netskope-truststore.jks
+keytool -import -trustcacerts -file /opt/netskope/nsintermediate.pem -alias custom-Intermediate-CA -keystore ~/.gradle/netskope-truststore.jks
 ```
 
   Then add these lines to `~/.gradle/gradle.properties`, with your own user name. They apply to all of your Gradle builds:
