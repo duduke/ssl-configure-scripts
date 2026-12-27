@@ -46,6 +46,8 @@ Options: `--bundle PATH`, `--tenant HOST`, `--all` (no per-tool questions), `--d
   `Netskope-Api-Token` header.
 * The token is read from `NETSKOPE_API_TOKEN` or a hidden prompt. It is never written to the config, the log or the
   screen. Only the tenant host name is saved in `ns_tools_config.json`.
+* No tenant is built in. Give yours with `--tenant`, the `NETSKOPE_TENANT` variable or at the prompt; later runs reuse
+  the saved one. `ns_deploy_tools.py` never contacts a tenant: it installs the bundle you ship with it.
 * TLS verification is always on. If the call fails (bad token, wrong scope, network), the script says why and falls
   back to the manual steps.
 * `ns_deploy_tools.py` never downloads anything. Ship it the finished bundle.
@@ -79,6 +81,7 @@ commands hide the reason for a failure. npm, pnpm, Yarn, pip, Composer and Go us
   no network or a blocked site.
 * The script first checks that `https://example.com` really is inspected. If it isn't, it warns you, because every tool
   connects then, whatever its settings.
+* `SKIPPED`: Python is installed, but its `requests` package is not.
 * Exit codes: `0` all OK, `1` a tool refuses the certificate, `3` some tools could not be checked.
 * Not checked: WinGet, Livepatch, OCI CLI, GitLab CLI, Fastlane, Amplify, Heroku, Salesforce CLI and Shopify CLI.
 
@@ -92,8 +95,9 @@ you changed afterwards are left alone. The earlier values are kept in `~/.netsko
 installed bundle for the machine-wide variables that Windows' SYSTEM account sets.
 
 * The bundle stays, because other accounts may use it. The script prints its path so you can delete it.
-* Settings made by a version without `--uninstall` are removed too, but their earlier values were not saved.
-  Two exceptions stay: the `.curlrc` options on Windows and WinGet's certificate pinning setting.
+* It only touches settings it has a record of making. Settings made by a version without `--uninstall` have no record, so
+  they stay. The script lists those that point at the installed bundle as `KEPT`, so you can remove them by hand. The
+  block in `.bashrc` or `.zshrc` needs no record and is always removed.
 * Ubuntu Livepatch keeps its setting.
 * As root, the script undoes the settings of one user, chosen as for a deployment. Run it once per user.
 

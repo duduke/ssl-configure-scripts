@@ -351,6 +351,26 @@ class Uninstall(Base):
         self.assertEqual(self.undo(), [])
         self.assertIn("/chosen/later.pem", read(c.hgrc_path()))
 
+    def test_same_file_name_elsewhere_is_restored(self):
+        """People keep their own netskope-cert-bundle.pem, for example in C:\\netskope."""
+        theirs = os.path.join(self.home, "netskope", c.BUNDLE_NAME)
+        text = "[web]\ncacerts = %s\n" % theirs
+        write(c.hgrc_path(), text)
+        for _ in range(2):
+            c.hgrc_configure(self.BUNDLE)
+        self.assertEqual([r[1] for r in self.undo()], ["undone"])
+        self.assertEqual(read(c.hgrc_path()), text)
+
+    def test_settings_without_a_record_are_kept(self):
+        os.environ["NS_BUNDLE_DIR"] = os.path.join(self.home, "store")
+        text = "[web]\ncacerts = %s\n" % os.path.join(self.home, "store", c.BUNDLE_NAME)
+        write(c.hgrc_path(), text)
+        for options in ({"dry_run": True}, {}):
+            self.assertEqual([r[1] for r in self.undo(**options)], ["kept"])
+        self.assertEqual(read(c.hgrc_path()), text)
+        self.assertEqual(self.quiet(m.report_uninstall), 0)
+        self.assertIn("Nothing to undo", self.output)
+
     def test_curlrc(self):
         path = os.path.join(self.home, ".curlrc")
         for text in (None, "--silent\n", "--ca-native\n--silent\n"):
@@ -373,6 +393,38 @@ class Verify(Base):
         for code, output, expected in cases:
             with self.subTest(output):
                 self.assertEqual(m.judge(code, output, r"HTTP 403")[0], expected)
+
+    def python_stubs(self, **stubs):
+        """Put only these on PATH: "placeholder", "bare" (no Requests) or "full" (with Requests)."""
+        folder = os.path.join(self.home, "stubs")
+        write(os.path.join(folder, "lib", "requests.py"), "def get(url, timeout): pass\n")
+        write(os.path.join(folder, "empty", "requests.py"), "raise ImportError\n")
+        for name, kind in stubs.items():
+            lib = os.path.join(folder, "lib" if kind == "full" else "empty")
+            if WINDOWS:
+                body = "@echo Python was not found; run without arguments to install from the Microsoft Store& exit /b 9009\n"
+                if kind != "placeholder":
+                    body = '@set "PYTHONPATH=%s"\n@"%s" %%*\n' % (lib, sys.executable)
+                write(os.path.join(folder, name + ".cmd"), body)
+            else:
+                body = "#!/bin/sh\necho 'Python was not found'; exit 1\n"
+                if kind != "placeholder":
+                    body = '#!/bin/sh\nPYTHONPATH="%s" exec "%s" "$@"\n' % (lib, sys.executable)
+                os.chmod(write(os.path.join(folder, name), body), 0o755)
+        os.environ["PATH"] = folder + (os.pathsep + os.path.join(os.environ["SystemRoot"], "System32") if WINDOWS
+                                       else os.pathsep + "/bin")
+
+    def test_python_placeholder_is_passed_over(self):
+        check = next(k for k in m.CHECKS if k["label"] == "Python Requests")
+        cases = [(dict(python3="placeholder", python="full"), "ok"), (dict(python3="full", python="placeholder"), "ok"),
+                 (dict(python3="bare", python="full"), "ok"), (dict(python3="placeholder", python="bare"), "skipped")]
+        for stubs, expected in cases:
+            with self.subTest(stubs):
+                self.python_stubs(**stubs)
+                row = m.run_check(check, dict(os.environ))
+                self.assertEqual(row[1], expected, row)
+        self.python_stubs(python3="placeholder", python="placeholder")
+        self.assertIsNone(m.run_check(check, dict(os.environ)))
 
     def test_every_check_belongs_to_an_entry(self):
         for check in m.CHECKS:

@@ -370,10 +370,16 @@ def save_state(state):
 
 
 def is_ours(value, record):
-    """Whether a setting still holds what this script wrote, rather than something the user chose later."""
-    if not isinstance(value, str):
+    """Whether a setting still holds what this script recorded writing. A file name alone proves nothing: people also
+    point tools at a netskope-cert-bundle.pem of their own."""
+    return bool(record) and same_value(value, record.get("applied"))
+
+
+def same_value(a, b):
+    """Whether two settings are equal, or are two spellings of one path."""
+    if not isinstance(a, str) or not isinstance(b, str):
         return False
-    return bool(record and value == record.get("applied")) or os.path.basename(value) == BUNDLE_NAME
+    return a == b or os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
 def remember(key, current, applied, **extra):
@@ -381,7 +387,7 @@ def remember(key, current, applied, **extra):
     state = load_state()
     record = state.get(key)
     if is_ours(current, record):
-        state[key] = dict(record or {"previous": None}, applied=applied)
+        state[key] = dict(record, applied=applied)
     else:
         state[key] = dict(previous=current, applied=applied, **extra)
     try:
@@ -698,7 +704,11 @@ def yarn_configure(tool, bundle):
     if major is None:
         return False, "could not determine yarn version"
     get, set_, _ = tool_setting(tool)
-    remember(setting_key(tool, get), read_setting(tool, get), bundle)
+    key, current = setting_key(tool, get), read_setting(tool, get)
+    state = load_state()
+    if major < 2 and key not in state and any(k.endswith(":cafile") and is_ours(current, r) for k, r in state.items()):
+        current = None                # Yarn 1 only repeats npm's setting, which this script has just made
+    remember(key, current, bundle)
     r = run([arg.replace("{value}", bundle) for arg in set_], timeout=60)
     detail = "yarn %d: set %s" % (major, get[-1])
     if major >= 2:

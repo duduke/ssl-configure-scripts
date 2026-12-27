@@ -314,7 +314,8 @@ class RealTools(unittest.TestCase):
     # ---- values that were there before
     def test_uninstall_restores_earlier_values(self):
         """Two runs, then --uninstall: the setting from before the first run must be back."""
-        earlier = os.path.join(self.home, "company.pem")
+        earlier = os.path.join(self.home, "netskope", c.BUNDLE_NAME)      # their own file, under the script's file name
+        os.makedirs(os.path.dirname(earlier))
         shutil.copy(self.pki.root, earlier)
         env = clean_env(self.home, COMPOSER_HOME=os.path.join(self.home, "composer"), COMPOSER_ALLOW_SUPERUSER="1")
         with mock.patch.dict(os.environ, env, clear=True):
@@ -332,6 +333,18 @@ class RealTools(unittest.TestCase):
                     self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(self.pki.bundle))
                     self.undo(env)
                     self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(earlier))
+
+    def test_uninstall_leaves_nothing_of_npm_in_yarn(self):
+        """Yarn 1 also reads npm's cafile, so with npm configured first it seems to have an earlier value."""
+        self.need("npm")
+        env = clean_env(self.home)
+        with mock.patch.dict(os.environ, env, clear=True):
+            if not c.find_exe("yarn") or c.yarn_major() != 1:
+                self.skipTest("Yarn 1 is not the default yarn")
+            self.configure(env, entry("npm"), entry("Yarn"))
+            self.undo(env)
+            tool = next(t for t in c.TOOLS if t["name"] == entry("Yarn"))
+            self.assertIsNone(c.read_setting(tool, c.tool_setting(tool)[0]))
 
     # ---- Java trust store, on a copy so the installed JDK stays as it is
     def _java(self):

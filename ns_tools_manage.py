@@ -22,11 +22,20 @@ class Step:
         self.name, self.detail, self.action = name, detail, action
 
     def run(self):
+        if not self.action:
+            return self.name, "kept", self.detail
         try:
             problem = self.action()
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             problem = str(e) or type(e).__name__
         return (self.name, "fail", "%s: %s" % (self.detail, problem)) if problem else (self.name, "undone", self.detail)
+
+
+def _unrecorded(name, what, value):
+    """A row for a setting that points at the installed bundle although this script has no record of making it."""
+    if c.same_value(value, os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)):
+        yield Step(name, "%s points at the bundle, but this script has no record of setting it; remove it by hand if you "
+                         "no longer want it" % what, None)
 
 
 def _checked(cmd, **options):
@@ -74,10 +83,12 @@ def _undo_windows_env():
         key, stored = "env:" + name, c.windows_env(name, machine)
         record = state.get(key)
         if not stored or not c.is_ours(stored[0], record):
+            for step in _unrecorded("Environment variables", name, stored[0]) if stored and not record else []:
+                yield step
             continue
-        previous = record.get("previous") if record else None
+        previous = record.get("previous")
 
-        def restore(name=name, key=key, previous=previous, kind=(record or {}).get("type")):
+        def restore(name=name, key=key, previous=previous, kind=record.get("type")):
             hive, path = c._windows_env_key(machine)
             with winreg.OpenKey(hive, path, 0, winreg.KEY_SET_VALUE) as k:
                 if previous is None:
@@ -104,8 +115,10 @@ def _undo_setting(tool):
     key, current = c.setting_key(tool, get), c.read_setting(tool, get)
     record = c.load_state().get(key)
     if not c.is_ours(current, record):
+        for step in _unrecorded(tool["name"], get[-1], current) if not record else []:
+            yield step
         return
-    previous = record.get("previous") if record else None
+    previous = record.get("previous")
 
     def restore():
         cmd = unset if previous is None else [arg.replace("{value}", previous) for arg in set_]
@@ -139,8 +152,10 @@ def _undo_hgrc():
     key = "hgrc:" + path
     record = c.load_state().get(key)
     if not c.is_ours(c.hgrc_value(text), record):
+        for step in _unrecorded("Mercurial", "[web] cacerts", c.hgrc_value(text)) if not record else []:
+            yield step
         return
-    previous = record.get("previous") if record else None
+    previous = record.get("previous")
 
     def restore():
         out, in_web = [], False
@@ -245,7 +260,7 @@ def uninstall(user=None, dry_run=False):
     """Undo everything, or only list it. With `user` (running as root), personal settings are undone as that user."""
     def rows(**scope):
         for step in list(undo_steps(**scope)):
-            yield (step.name, "would undo", step.detail) if dry_run else step.run()
+            yield (step.name, "would undo", step.detail) if dry_run and step.action else step.run()
     if not user:
         return list(rows())
     return c.run_as_user(user, lambda: rows(machine=False)) + list(rows(personal=False))
@@ -283,7 +298,7 @@ CHECKS = [
     dict(label="cURL", entry="cURL", cmd=["curl", "-sS", "-o", os.devnull, "{url}"]),
     dict(label="Git", entry="Git", cmd=["git", "ls-remote", "{url}", "HEAD"], url="https://github.com/git/git.git",
          env=dict(GIT_TERMINAL_PROMPT="0"), reached=r"not found|returned error: \d+|could not read Username"),
-    dict(label="Python Requests", entry="Python Requests", cmd=["python3", "-c", PYTHON_FETCH, "{url}"], needs="requests"),
+    dict(label="Python Requests", entry="Python Requests", cmd=["python3", "-c", PYTHON_FETCH, "{url}"], python=True),
     dict(label="pip", entry="Python Requests", cmd=["pip", "download", "--no-deps", "--no-cache-dir", "--retries", "1",
                                                     "--disable-pip-version-check", "-d", "{dir}", "six"],
          reached=r"HTTP error 40\d|40\d Client Error|No matching distribution"),
@@ -365,22 +380,36 @@ def _usable(check, env):
     if check.get("yarn"):
         major = c.yarn_major()
         return major is not None and (major >= 2) == (check["yarn"] == 2)
-    if check.get("needs") == "requests":
-        return c.run([check["cmd"][0], "-c", "import requests"], env=env).returncode == 0
     if check.get("needs") == "java11":           # older versions cannot run a source file, and a JRE has no compiler
         r = c.run(["java", "--list-modules"], env=env)
         return r.returncode == 0 and "jdk.compiler" in r.stdout
     return True
 
 
+def find_python(env):
+    """(name, has_requests) of the Python to check: the first that has Requests, else the first that runs at all.
+    Finding the file is not enough: Windows ships python.exe and python3.exe placeholders that only open the Store."""
+    working = None
+    for name in ("python", "python3", "py") if c.OS == "win" else ("python3", "python"):
+        try:
+            if c.run([name, "-c", "import requests"], env=env, timeout=60).returncode == 0:
+                return name, True
+            if not working and c.run([name, "-c", "print('runs')"], env=env, timeout=60).stdout.strip() == "runs":
+                working = name
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return working, False
+
+
 def run_check(check, env):
     """Run one check. Returns (label, status, detail), or None when the tool is not installed."""
     cmd = list(check["cmd"])
-    if cmd[0] == "python3" and not c.find_exe("python3"):
-        cmd[0] = "python"
-    if not c.find_exe(cmd[0]):
+    if check.get("python"):
+        cmd[0], has_requests = find_python(env)
+        if cmd[0] and not has_requests:
+            return check["label"], "skipped", "the requests package is not installed for %s" % cmd[0]
+    if not cmd[0] or not c.find_exe(cmd[0]):
         return None
-    check = dict(check, cmd=cmd)
     url = check.get("url", GENERIC_URL)
     host = urlsplit(url)
     env = dict(env, **check.get("env", {}))
@@ -438,11 +467,11 @@ def report_uninstall(user=None, dry_run=False, quiet=False):
     rows = uninstall(user, dry_run)
     for name, status, detail in rows:
         c.log("[%s] %s - %s" % (status.upper(), name, detail), quiet=quiet)
-    failed = sum(1 for row in rows if row[1] == "fail")
-    if not rows:
+    undone, failed = (sum(1 for row in rows if row[1] == status) for status in ("undone", "fail"))
+    if all(row[1] == "kept" for row in rows):
         c.log("Nothing to undo.", quiet=quiet)
     elif not dry_run:
-        c.log("Uninstall finished: %d undone, %d failed." % (len(rows) - failed, failed), quiet=quiet)
+        c.log("Uninstall finished: %d undone, %d failed." % (undone, failed), quiet=quiet)
     bundle = os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)
     if os.path.exists(bundle):
         c.log("The bundle stays at %s, because other accounts may use it. Delete it if none do." % bundle, quiet=quiet)

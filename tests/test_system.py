@@ -143,7 +143,7 @@ class WindowsMachine(SystemTest):
 
     def test_uninstall_restores_an_earlier_user_variable(self):
         import winreg
-        name, earlier = "GIT_SSL_CAINFO", (r"%USERPROFILE%\company.pem", winreg.REG_EXPAND_SZ)
+        name, earlier = "GIT_SSL_CAINFO", (r"%USERPROFILE%\netskope\netskope-cert-bundle.pem", winreg.REG_EXPAND_SZ)
         self.assertIsNone(c.windows_env(name, False))
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, name, 0, earlier[1], earlier[0])
