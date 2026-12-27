@@ -2,7 +2,8 @@
 ns_tools_common.py - shared definitions for the Netskope dev-tools SSL helper.
 
 Each tool entry describes:
-  detect   : how to find the tool (executable name(s) and/or filesystem paths)
+  exes, find : how to find the tool: names of executables, or the name of a function here that lists where it is
+  old_names : what the entry was called in saved configurations of earlier versions
   method   : how to configure it
                env      -> set an environment variable to the bundle path
                cmd      -> run a command that takes the bundle path
@@ -12,6 +13,8 @@ Each tool entry describes:
                manual   -> cannot be automated, show instructions
                os_store -> relies on the OS certificate store (no action here)
                depends  -> covered by another tool's configuration
+               jetbrains, gradle_user, storage_explorer, arduino, snowflake
+                        -> the files or registry values of a desktop application; see "desktop applications" below
   platforms: which OSes the entry applies to (win / mac / linux)
   scope    : "machine" for steps that change the whole machine; everything else belongs to one user's account
   windows_env: further variables an "env" entry needs on Windows
@@ -20,7 +23,7 @@ Each tool entry describes:
 
 Based on the "SSL Inspection - Development Tools / CLI Tools" Confluence article.
 """
-import functools, json, os, platform, re, shutil, ssl, subprocess, sys, tempfile
+import functools, glob, hashlib, json, os, platform, re, shutil, ssl, struct, subprocess, sys, tempfile, time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0] else __file__))
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "ns_tools_config.json")
@@ -60,15 +63,18 @@ TOOLS = [
     # ---- environment-variable based tools ----
     dict(name="OpenSSL / Ruby / Go / GLab / svn / Fastlane", exes=["openssl", "ruby", "go", "glab", "svn", "fastlane"],
          method="env", var="SSL_CERT_FILE", platforms=ALL,
-         note="On Windows and macOS, Go programs (including GLab) ignore SSL_CERT_FILE and read only the OS store"),
-    dict(name="cURL / Yum / pip (libcurl)", exes=["curl"], method="env", var="SSL_CERT_FILE", platforms=("mac", "linux"),
+         note="On Windows and macOS, programs built with Go 1.26 or older (GLab may be one) ignore SSL_CERT_FILE and read only the OS store"),
+    dict(name="cURL", old_names=["cURL / Yum / pip (libcurl)"], exes=["curl"], method="env", var="SSL_CERT_FILE", platforms=("mac", "linux"),
          note="Shares SSL_CERT_FILE with OpenSSL"),
     dict(name="cURL (Windows)", exes=["curl"], method="curlrc", platforms=("win",)),
     dict(name="Git", exes=["git"], method="env", var="GIT_SSL_CAINFO", platforms=ALL,
          note="Git for Windows set to the schannel backend ignores this and reads the Windows store, where the Netskope client installs its certificate"),
-    dict(name="Python Requests / Azure CLI / pip / oci-cli / OpenAI(py)", exes=["python", "python3", "pip", "pip3", "az", "oci"],
+    dict(name="Python Requests / Azure CLI / pip / oci-cli", old_names=["Python Requests / Azure CLI / pip / oci-cli / OpenAI(py)"],
+         exes=["python", "python3", "pip", "pip3", "az", "oci"],
          method="env", var="REQUESTS_CA_BUNDLE", platforms=ALL,
          note="Python 3.13+ enables strict X.509 checks; an older tenant CA without Authority Key Identifier fails with 'Missing Authority Key Identifier' even with the bundle set"),
+    dict(name="OpenAI for Python", exes=["python", "python3"], method="env", var="SSL_CERT_FILE", platforms=ALL,
+         note="The OpenAI library reads SSL_CERT_FILE and ignores REQUESTS_CA_BUNDLE. Recent versions also trust the OS store"),
     dict(name="AWS CLI / Boto3", exes=["aws"], method="env", var="AWS_CA_BUNDLE", platforms=ALL),
     dict(name="NodeJS / Amplify / Heroku / SFDX / Shopify / OpenAI(node)", exes=["node", "amplify", "heroku", "sfdx", "sf", "shopify"],
          method="env", var="NODE_EXTRA_CA_CERTS", platforms=ALL,
@@ -106,15 +112,17 @@ TOOLS = [
     dict(name="Maven (OS trust store alternative)", exes=["mvn"], method="manual", platforms=ALL,
          note="Use -Djavax.net.ssl.trustStoreType (Windows-ROOT / KeychainStore) in MAVEN_OPTS - NOT keyStoreType. Windows-ROOT only sees the current user store; JDK 19+ adds Windows-ROOT-LOCALMACHINE"),
     # ---- OS certificate store ----
-    dict(name="Linux OS store (Zypper, VMs)", exes=["update-ca-certificates", "update-ca-trust"], method="linux_store",
+    dict(name="Linux OS store (Zypper, Yum, DNF, Docker, VMs)", old_names=["Linux OS store (Zypper, VMs)"], exes=["update-ca-certificates", "update-ca-trust"], method="linux_store",
          platforms=("linux",), needs_root=True, scope="machine"),
     # ---- tools that rely on the OS store (informational) ----
     dict(name="Volta", exes=["volta"], method="depends", platforms=ALL,
          note="OS-store support is unreliable (open Volta issue: not all system certs are used). Covered by NODE_EXTRA_CA_CERTS from the NodeJS entry"),
     dict(name="NuGet (Windows)", exes=["nuget", "dotnet"], method="os_store", platforms=("win",),
          note="Netskope client installs the cert in the Windows store"),
-    dict(name="NuGet (Linux/Mac)", exes=["nuget", "dotnet"], method="linux_store_hint", platforms=("mac", "linux"),
-         note="Unconfirmed: NuGet has no SSL_CERT_FILE support (open request); installing the cert into the OS store is the practical fix (see Linux OS store entry)"),
+    dict(name="NuGet (Linux)", old_names=["NuGet (Linux/Mac)"], exes=["dotnet", "nuget"], method="env", var="SSL_CERT_FILE",
+         platforms=("linux",), note=".NET on Linux finds its trusted certificates the way OpenSSL does. If a build still fails, run: dotnet build-server shutdown"),
+    dict(name="NuGet (Mac)", old_names=["NuGet (Linux/Mac)"], exes=["dotnet", "nuget"], method="os_store", platforms=("mac",),
+         note=".NET on macOS uses the keychain, where the Netskope client installs its certificate"),
     dict(name="Visual Studio Code", exes=["code"], method="os_store", platforms=ALL,
          note="Embedded Chromium uses the OS store; embedded git uses the Git setting"),
     dict(name="Mercurial", exes=["hg"], method="hgrc", platforms=ALL,
@@ -124,27 +132,34 @@ TOOLS = [
     dict(name="Cargo (Rust)", exes=["cargo"], method="env", var="CARGO_HTTP_CAINFO", platforms=ALL,
          windows_env={"CARGO_HTTP_CHECK_REVOKE": "false"},
          note="Uses CARGO_HTTP_CAINFO; also needs the Git setting. On Windows the revocation check is turned off, because it fails on inspection certificates that carry no revocation address"),
-    dict(name="SwiftPM", exes=["swift", "xcodebuild"], method="manual", platforms=("mac",),
-         note="Run: xcodebuild -resolvePackageDependencies -scmProvider system (Xcode < 12.5)"),
+    dict(name="SwiftPM", exes=["swift", "xcodebuild"], method="depends", platforms=("mac",),
+         note="Fetches packages with Git, so the Git entry covers it. Xcode older than 12.5 also needs: xcodebuild -resolvePackageDependencies -scmProvider system"),
+    dict(name="Sourcetree", exes=[], find="sourcetree_apps", method="cmd", platforms=("mac",),
+         cmd=["git", "config", "--global", "http.sslCAInfo", "{bundle}"], get=["git", "config", "--global", "http.sslCAInfo"],
+         unset=["git", "config", "--global", "--unset", "http.sslCAInfo"],
+         note="Applications started from the Dock do not see the shell's variables, so Git's own configuration is used"),
+    # ---- desktop applications ----
+    dict(name="JetBrains IDEs", exes=[], find="jetbrains_configs", method="jetbrains", platforms=ALL,
+         note="Adds the certificates to the IDE's own list (Settings > Tools > Server Certificates), also for Android Studio. Restart the IDE. On Windows also enable Advanced Settings > Use Windows certificate store for Git"),
+    dict(name="Android Studio (Gradle)", old_names=["Android Studio"], exes=[], find="android_studios", method="gradle_user", platforms=ALL,
+         note="Points Gradle at a trust store made from the bundle, in gradle.properties of the user's Gradle folder"),
+    dict(name="Azure Storage Explorer", exes=[], find="storage_explorer_configs", method="storage_explorer", platforms=ALL,
+         note="Known bug: imported certificates can be ignored when the proxy source is 'System proxy', and the application switches to that by itself after a certificate error. If it was started behind Netskope before, check Edit > Configure Proxy. Restart the application"),
+    dict(name="Arduino IDE 1.x", old_names=["Arduino IDE"], exes=[], find="arduino_folders", method="arduino", platforms=("win",),
+         needs_root=True, scope="machine", note="Makes the IDE use the Windows store. No documented method exists for IDE 2.x"),
+    dict(name="Snowflake ODBC", exes=[], find="snowflake_settings", method="snowflake", platforms=("win", "linux"), needs_root=True,
+         scope="machine", note="Driver 3.x. Version 4 reads the OS store"),
     # ---- manual / GUI ----
-    dict(name="JetBrains IDEs", exes=[], method="manual", platforms=ALL,
-         note="Settings > Tools > Server Certificates: import the Netskope Root and Intermediate files (not the old nscacert/nstenantcert names). Only covers the IDE's own connections; Gradle/Maven need the JDK keystore too. On Windows also enable Advanced Settings > Use Windows certificate store for Git"),
-    dict(name="Azure Storage Explorer", exes=[], method="manual", platforms=ALL,
-         note="Edit > SSL Certificates > Import Certificates: import ALL chain certs (root + intermediate). Known bug: ignored when proxy source is 'System proxy'"),
-    dict(name="Android Studio", exes=[], method="manual", platforms=("win", "mac"),
-         note="keytool -import the Netskope Root and Intermediate as SEPARATE files with different aliases into the bundled JBR cacerts (default password: changeit). Not verified"),
     dict(name="Kubernetes (kubectl)", exes=["kubectl"], method="manual", platforms=ALL,
          note="No clean fix. Use --insecure-skip-tls-verify or a Certificate Pinned App + steering exception"),
-    dict(name="Docker", exes=["docker"], method="manual", platforms=ALL,
-         note="Install the certs in the OS store of the Docker host (see Stefano Artioli's guide)"),
+    dict(name="Docker (Linux)", old_names=["Docker"], exes=["docker"], method="depends", platforms=("linux",),
+         note="Covered by the Linux OS store entry, once Docker has been restarted. Images need the certificates inside them, see Docker's documentation"),
+    dict(name="Docker (Windows/Mac)", old_names=["Docker"], exes=["docker"], method="os_store", platforms=("win", "mac"),
+         note="Docker Desktop uses the OS store, where the Netskope client installs its certificate. Images need the certificates inside them, see Docker's documentation"),
     dict(name="Cursor", exes=["cursor"], method="manual", platforms=ALL,
-         note="Cursor docs: set NODE_EXTRA_CA_CERTS (done via NodeJS entry). If streaming still fails, set Settings > Network > HTTP Compatibility Mode = HTTP/1.1 (cursor.general.disableHttp2)"),
+         note="Cursor asks to leave its domains out of SSL inspection, because it pins some certificates: add a steering exception for *.cursor.sh and *.cursor.com. NODE_EXTRA_CA_CERTS (NodeJS entry) covers the extensions that use Node"),
     dict(name="GitHub Copilot", exes=[], method="manual", platforms=ALL,
-         note="Per current GitHub docs Copilot reads the OS trust store (win-ca / mac-ca / OpenSSL paths on Linux) and NODE_EXTRA_CA_CERTS. Verify against the Business/Individual statement in the article"),
-    dict(name="Arduino IDE", exes=[], method="manual", platforms=("win",),
-         note="Arduino IDE 1.x ONLY: add trustStore options to arduino.l4j.ini. No documented method exists for IDE 2.x"),
-    dict(name="Snowflake ODBC", exes=[], method="manual", platforms=("win",),
-         note=r"Windows: copy the bundle over the PEM in C:\Program Files\Snowflake ODBC Driver\etc. Linux 3.x: CABundleFile in simba.snowflake.ini. 4.x driver uses sf.odbc.ini"),
+         note="Reads the OS store, where the Netskope client installs its certificate. On Linux, use the Linux OS store entry"),
 ]
 
 
@@ -168,8 +183,21 @@ def read_text(path):
         return f.read()
 
 
+def line_ending(path):
+    """The line ending that a file uses, or the system's own when it has none yet."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return os.linesep
+    windows = data.count(b"\r\n")
+    return os.linesep if b"\n" not in data else "\r\n" if windows * 2 > data.count(b"\n") else "\n"
+
+
 def write_text(path, text):
-    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+    """Write a text file, keeping the line ending it already has: read_text() turns every kind into \\n."""
+    ending = line_ending(path)
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline=ending) as f:
         f.write(text)
 
 
@@ -505,6 +533,11 @@ def _windows_env_key(machine):
 PROFILE_MARKERS = "# >>> netskope-dev-tools >>>", "# <<< netskope-dev-tools <<<"
 
 
+def marked_block(lines):
+    """Lines that this script adds to a file, in the form that --uninstall removes again."""
+    return "\n%s\n%s\n%s\n" % (PROFILE_MARKERS[0], "\n".join(lines), PROFILE_MARKERS[1])
+
+
 def shell_profiles():
     names = ["~/.zshrc"] if OS == "mac" else ["~/.bashrc", "~/.zshrc"]
     return [os.path.expanduser(name) for name in names]
@@ -537,7 +570,6 @@ def set_env(var, value):
             continue
         try:
             text = read_text(prof)
-            block = ""
             if marker_start in text:
                 pre, rest = text.split(marker_start, 1)
                 body, post = rest.split(marker_end, 1) if marker_end in rest else (rest, "")
@@ -546,8 +578,7 @@ def set_env(var, value):
                 block = marker_start + "\n" + "\n".join(lines) + "\n" + marker_end
                 text = pre + block + post
             else:
-                block = "\n" + marker_start + "\n" + 'export %s="%s"' % (var, value) + "\n" + marker_end + "\n"
-                text += block
+                text += marked_block(['export %s="%s"' % (var, value)])
             write_text(prof, text)
             ok = True
         except OSError as e:
@@ -579,8 +610,7 @@ def write_curlrc():
             before = state.get("curlrc:" + path, {})
             state["curlrc:" + path] = dict(lines=before.get("lines", []) + add.split(), created=before.get("created", created))
             save_state(state)
-            with open(path, "a") as f:
-                f.write(("\n" if existing and not existing.endswith("\n") else "") + add)
+            write_text(path, existing + ("\n" if existing and not existing.endswith("\n") else "") + add)
         return True, path
     except OSError as e:
         return False, str(e)
@@ -734,6 +764,8 @@ def linux_store_links():
 
 def linux_store():
     """(folder, file extension, update command) of the OS certificate store."""
+    if shutil.which("update-ca-certificates") and os.path.isdir("/etc/pki/trust/anchors"):          # openSUSE, SLES
+        return "/etc/pki/trust/anchors", ".pem", ["update-ca-certificates"]
     if shutil.which("update-ca-certificates"):
         return "/usr/local/share/ca-certificates", ".crt", ["update-ca-certificates"]
     if shutil.which("update-ca-trust"):
@@ -761,7 +793,8 @@ def linux_store_install(bundle):
     except OSError as e:
         return False, "need root: %s" % e
     r = run(cmd)
-    return r.returncode == 0, (r.stdout + r.stderr).strip()
+    note = "; restart Docker, it reads the certificates only when it starts" if find_exe("dockerd") else ""
+    return r.returncode == 0, (r.stdout + r.stderr).strip() + note
 
 
 WINGET_SETTING = "BypassCertificatePinningForMicrosoftStore"
@@ -904,6 +937,265 @@ def node_sysca_configure(bundle):
     ok, d = set_env("NODE_USE_SYSTEM_CA", "1")
     return ok, "Node %s: NODE_USE_SYSTEM_CA=1 (%s)" % (label, d)
 
+# ----------------------------------------------------- desktop applications
+def _profile_folder(windows_variable, windows, mac, linux_variable, linux):
+    if OS == "win":
+        own = None if is_windows_system() else os.environ.get(windows_variable)       # SYSTEM's own is not the user's
+        return own or os.path.join(user_profile_dir(), "AppData", windows)
+    home = os.path.expanduser("~")
+    if OS == "mac":
+        return os.path.join(home, "Library", mac)
+    return os.environ.get(linux_variable) or os.path.join(home, linux)
+
+
+def app_config_dir():
+    """The folder in which desktop applications keep a user's settings."""
+    return _profile_folder("APPDATA", "Roaming", "Application Support", "XDG_CONFIG_HOME", ".config")
+
+
+def app_cache_dir():
+    return _profile_folder("LOCALAPPDATA", "Local", "Caches", "XDG_CACHE_HOME", ".cache")
+
+
+def program_files():
+    return [os.environ[name] for name in ("ProgramFiles", "ProgramFiles(x86)") if os.environ.get(name)]
+
+
+def _folders(*patterns):
+    return sorted(path for pattern in patterns for path in glob.glob(pattern) if os.path.isdir(path))
+
+
+NOT_HERE = "info", "not found on this machine, or not started by this user yet"
+
+
+def sourcetree_apps():
+    return _folders("/Applications/Sourcetree.app", os.path.expanduser("~/Applications/Sourcetree.app"))
+
+
+def jetbrains_configs():
+    """Settings folders of the JetBrains IDEs and Android Studio that this user has started, one per version."""
+    if not has_user_profile():
+        return []
+    found = _folders(os.path.join(glob.escape(app_config_dir()), "JetBrains", "*"),
+                     os.path.join(glob.escape(app_config_dir()), "Google", "AndroidStudio*"))
+    return [path for path in found if re.search(r"\d{4}\.\d", os.path.basename(path))]
+
+
+def jetbrains_store(config):
+    return os.path.join(config, "ssl", "cacerts")
+
+
+def jetbrains_keytool(config):
+    """keytool from the installed Java, or else from the IDE's own Java, whose place the IDE notes in its cache folder."""
+    home = os.environ.get("JAVA_HOME")
+    keytool = find_exe("keytool") or (shutil.which(os.path.join(home, "bin", "keytool")) if home else None)
+    if keytool:
+        return keytool
+    vendor, version = os.path.split(config)
+    ide = read_text(os.path.join(app_cache_dir(), os.path.basename(vendor), version, ".home")).strip()
+    for java in ("jbr", os.path.join("jbr", "Contents", "Home")) if ide else ():
+        keytool = shutil.which(os.path.join(ide, java, "bin", "keytool"))
+        # SYSTEM must not run a program that the user could have replaced
+        if keytool and (not is_windows_system() or any(
+                os.path.normcase(os.path.realpath(keytool)).startswith(os.path.normcase(folder) + os.sep) for folder in program_files())):
+            return keytool
+    return None
+
+
+def jetbrains_call(config):
+    """A function that runs keytool on the IDE's list of accepted certificates, or None."""
+    keytool = jetbrains_keytool(config)
+    # the fixed password is CertificateManager.DEFAULT_PASSWORD in the IDE's source
+    return keytool and (lambda *args: subprocess.run(
+        [keytool] + list(args) + ["-storepass", "changeit", "-keystore", jetbrains_store(config)],
+        capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL))
+
+
+def jetbrains_configure(bundle):
+    rows = []
+    for config in jetbrains_configs():
+        call = jetbrains_call(config)
+        if call:
+            os.makedirs(os.path.dirname(jetbrains_store(config)), exist_ok=True)
+        ok, detail = java_import(bundle, call) if call else (False, NO_KEYTOOL)
+        rows.append((ok, "%s: %s" % (os.path.basename(config), detail)))
+    return _summary(rows, "restart the IDE")
+
+
+def _summary(rows, afterwards):
+    if not rows:
+        return NOT_HERE
+    ok = all(row[0] for row in rows)
+    return "ok" if ok else "fail", "; ".join([row[1] for row in rows] + ([afterwards] if ok else []))
+
+
+def android_studios():
+    """Where Android Studio is installed, or has left its settings."""
+    installed = ["/Applications/Android Studio*.app", os.path.expanduser("~/Applications/Android Studio*.app")] if OS == "mac" else [
+        os.path.join(glob.escape(folder), "Android", "Android Studio*") for folder in program_files()] if OS == "win" else [
+        "/opt/android-studio*", "/usr/local/android-studio*", os.path.expanduser("~/android-studio*"), "/snap/android-studio"]
+    return [path for path in jetbrains_configs() if os.path.basename(path).startswith("AndroidStudio")] + _folders(*installed)
+
+
+def gradle_properties():
+    if OS == "win" and is_windows_system():
+        return os.path.join(user_profile_dir(), ".gradle", "gradle.properties")
+    home = user_profile_dir() if OS == "win" else os.path.expanduser("~")
+    return os.path.join(os.environ.get("GRADLE_USER_HOME") or os.path.join(home, ".gradle"), "gradle.properties")
+
+
+def gradle_store(properties):
+    return os.path.join(os.path.dirname(properties), "netskope-truststore.jks")
+
+
+def write_java_store(path, certificates):
+    """Write (alias, PEM) pairs as a Java trust store with the password "changeit". The format is simple, and the
+    alternative is to start keytool once for each of the bundle's 150 certificates, on a machine that may have none."""
+    def text(value):
+        return struct.pack(">H", len(value)) + value.encode("ascii")
+    now = int(time.time() * 1000)
+    data = struct.pack(">III", 0xFEEDFEED, 2, len(certificates))
+    for alias, pem in certificates:
+        der = ssl.PEM_cert_to_DER_cert(pem.strip())
+        data += struct.pack(">I", 2) + text(alias) + struct.pack(">Q", now) + text("X.509") + struct.pack(">I", len(der)) + der
+    data += hashlib.sha1("changeit".encode("utf-16-be") + b"Mighty Aphrodite" + data).digest()
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def without_block(text):
+    """`text` without what marked_block() added, or None when the end of the block is missing."""
+    start, end = PROFILE_MARKERS
+    if start not in text:
+        return text
+    before, rest = text.split(start, 1)
+    if end not in rest:
+        return None
+    after = rest.split(end, 1)[1]
+    return (before[:-1] if before.endswith("\n") else before) + (after[1:] if after.startswith("\n") else after)
+
+
+def gradle_configure(bundle):
+    """Gradle started by Android Studio runs on the Java inside the application. Changing that Java would break the
+    application's signature on macOS and be lost with every update, so Gradle is told to use a trust store of its own."""
+    if not android_studios():
+        return NOT_HERE
+    path = gradle_properties()
+    own = without_block(read_text(path))
+    if own is None:
+        return "fail", "the netskope-dev-tools block in %s has no end marker" % path
+    if re.search(r"^(?!\s*[#!]).*javax\.net\.ssl\.trustStore", own, re.M):
+        return "manual", "%s already sets a trust store; import the Netskope Root and Intermediate there" % path
+    store = gradle_store(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    public = split_pem(bundle)[2:]
+    write_java_store(store, netskope_certs(bundle) + [("public-%d" % i, pem) for i, pem in enumerate(public)])
+    remember("gradle:" + path, None, store)
+    # Java reads this file as Latin-1 with \uXXXX for everything else, and treats a backslash as an escape
+    value = "".join(ch if ord(ch) < 128 else "\\u%04x" % ord(ch) for ch in store.replace("\\", "/"))
+    write_text(path, own + marked_block(["systemProp.javax.net.ssl.trustStore=" + value,
+                                         "systemProp.javax.net.ssl.trustStorePassword=changeit",
+                                         "systemProp.javax.net.ssl.trustStoreType=JKS"]))
+    return "ok", "trust store set in %s; it applies to all Gradle builds of this user" % path
+
+
+def storage_explorer_configs():
+    if not has_user_profile():
+        return []
+    return _folders(os.path.join(glob.escape(app_config_dir()), "StorageExplorer"),
+                    *([os.path.expanduser("~/snap/storage-explorer/current/.config/StorageExplorer")] if OS == "linux" else []))
+
+
+def storage_explorer_files(config):
+    return [os.path.join(config, "certs", name + ".pem") for name in ("netskope-intermediate", "netskope-root")]
+
+
+def storage_explorer_configure(bundle):
+    """What its menu does (Edit > SSL Certificates > Import Certificates): copy the files into its certs folder."""
+    rows = []
+    for config in storage_explorer_configs():
+        os.makedirs(os.path.join(config, "certs"), exist_ok=True)
+        for path, (_, pem) in zip(storage_explorer_files(config), netskope_certs(bundle)):
+            write_text(path, pem)
+        remember("storage_explorer:" + config, None, "certs")
+        rows.append((True, "certificates copied to %s" % os.path.join(config, "certs")))
+    return _summary(rows, "restart Storage Explorer")
+
+
+ARDUINO_OPTIONS = ["-Djavax.net.ssl.trustStore=NUL", "-Djavax.net.ssl.trustStoreType=Windows-ROOT"]
+
+
+def arduino_folders():
+    return [folder for folder in _folders(*(os.path.join(glob.escape(p), "Arduino*") for p in program_files()))
+            if os.path.exists(os.path.join(folder, "arduino.l4j.ini"))]
+
+
+def arduino_files():
+    """The Java options of arduino.exe and of arduino_debug.exe, its command-line twin."""
+    return [path for folder in arduino_folders() for path in sorted(glob.glob(os.path.join(glob.escape(folder), "arduino*.l4j.ini")))]
+
+
+def arduino_configure(bundle):
+    rows = []
+    for path in arduino_files():
+        text = read_text(path)
+        if "javax.net.ssl.trustStore" not in text:
+            write_text(path, text + ("" if text.endswith("\n") or not text else "\n") + "\n".join(ARDUINO_OPTIONS) + "\n")
+            remember("arduino:" + path, None, "options")
+        rows.append((True, path))
+    return _summary(rows, "the IDE now uses the Windows store; restart it")
+
+
+SNOWFLAKE_KEYS = [r"HKLM\SOFTWARE\Snowflake\Driver", r"HKLM\SOFTWARE\WOW6432Node\Snowflake\Driver"]
+SNOWFLAKE_FILES = ["/usr/lib/snowflake/odbc/lib/simba.snowflake.ini", "/usr/lib64/snowflake/odbc/lib/simba.snowflake.ini"]
+SNOWFLAKE_EARLIER = "# before netskope-dev-tools: "
+
+
+def snowflake_registry(key):
+    """The driver's CABundleFile value in one registry key, or None."""
+    r = run(["reg", "query", key, "/v", "CABundleFile"])
+    found = re.search(r"CABundleFile\s+REG_\w+\s+(.+)", r.stdout) if r.returncode == 0 else None
+    return found.group(1).strip() if found else None
+
+
+def snowflake_settings():
+    """The registry keys or files with the settings of Snowflake's ODBC driver 3.x. Version 4 reads the OS store."""
+    if OS == "win":
+        return [key for key in SNOWFLAKE_KEYS if snowflake_registry(key)]
+    return [path for path in SNOWFLAKE_FILES if os.path.exists(path)]
+
+
+def snowflake_restore(text):
+    """The driver's settings file as it was before snowflake_configure()."""
+    if SNOWFLAKE_EARLIER not in text:
+        return text
+    lines = [l for l in text.splitlines(True) if not l.startswith("CABundleFile=")]
+    return "".join(l[len(SNOWFLAKE_EARLIER):] if l.startswith(SNOWFLAKE_EARLIER) else l for l in lines)
+
+
+def snowflake_configure(bundle):
+    rows = []
+    for place in snowflake_settings():
+        if OS == "win":
+            remember("snowflake:" + place, snowflake_registry(place), bundle)
+            r = run(["reg", "add", place, "/v", "CABundleFile", "/t", "REG_SZ", "/d", bundle, "/f"])
+            rows.append((r.returncode == 0, place + ("" if r.returncode == 0 else ": " + (r.stdout + r.stderr).strip())))
+        else:
+            # the earlier line stays in the file as a comment, because this runs as root, which keeps no record of its own
+            text = snowflake_restore(read_text(place))
+            text, found = re.subn(r"^(CABundleFile=.*)$", lambda m: SNOWFLAKE_EARLIER + m.group(1) + "\nCABundleFile=" + bundle,
+                                  text, count=1, flags=re.M)
+            if found:
+                write_text(place, text)
+            rows.append((bool(found), place + ("" if found else ": has no CABundleFile line")))
+    return _summary(rows, "restart programs that use the driver") if rows else (
+        "info", "driver 3.x not found on this machine")
+
+
+DESKTOP = dict(jetbrains=jetbrains_configure, gradle_user=gradle_configure, storage_explorer=storage_explorer_configure,
+               arduino=arduino_configure, snowflake=snowflake_configure)
+
+
 # ------------------------------------------------------------- dispatcher
 def apply_tool(tool, bundle):
     """Apply one tool entry. Returns (status, detail). status: ok / fail / manual / info"""
@@ -940,7 +1232,9 @@ def _apply_tool(tool, bundle):
         ok, d = yarn_configure(tool, bundle)
     elif m == "hgrc":
         ok, d = hgrc_configure(bundle)
-    elif m in ("depends", "linux_store_hint"):
+    elif m in DESKTOP:
+        return DESKTOP[m](bundle)
+    elif m == "depends":
         return "info", tool.get("note", "")
     elif m == "manual":
         return "manual", tool.get("note", "")
@@ -983,6 +1277,11 @@ def tools_for_this_os():
     return [t for t in TOOLS if OS in t["platforms"]]
 
 
+def named_in(tool, names):
+    """Whether a saved selection contains this entry, also under a name from an earlier version."""
+    return any(name in names for name in [tool["name"]] + tool.get("old_names", []))
+
+
 def detect(tool):
-    """True if any of the tool's executables is on PATH."""
-    return any(find_exe(e) for e in tool.get("exes", []))
+    """True if any of the tool's executables is on PATH, or its `find` function finds it."""
+    return any(find_exe(e) for e in tool.get("exes", [])) or bool(tool.get("find") and globals()[tool["find"]]())

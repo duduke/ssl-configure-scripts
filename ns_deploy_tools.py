@@ -92,12 +92,10 @@ def main():
         c.log("ERROR: config was created on '%s' but this machine is '%s'" % (cfg["os"], c.OS), quiet=True)
         return 2
 
-    by_name = {t["name"]: t for t in c.tools_for_this_os()}
-    tools = []
-    for name in sorted(set(cfg.get("selected", []))):
-        if name in by_name:
-            tools.append(by_name[name])
-        else:
+    selected = sorted(set(cfg.get("selected", [])))
+    tools = sorted((t for t in c.tools_for_this_os() if c.named_in(t, selected)), key=lambda t: t["name"])
+    for name in selected:
+        if not any(c.named_in(t, [name]) for t in tools):
             c.log("[SKIP] %s - not defined for this OS" % name, quiet=True)
 
     ok, user = target_user(args)

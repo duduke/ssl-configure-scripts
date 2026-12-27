@@ -33,7 +33,7 @@ def _openssl(*args):
 class Pki:
     """Root -> Intermediate -> server certificate for 127.0.0.1, like the chain an inspecting proxy presents."""
 
-    def __init__(self, folder, label="Test"):
+    def __init__(self, folder, label="Test", names=()):
         os.makedirs(folder, exist_ok=True)
         self.folder = folder
         path = lambda name: os.path.join(folder, name)
@@ -46,7 +46,8 @@ class Pki:
                     "[int]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
                     "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
                     "[server]\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-                    "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
+                    "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost%s\n"
+                    % "".join(",DNS:" + name for name in names) +
                     "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
         cnf = path("openssl.cnf")
         _openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "90", "-config", cnf,
@@ -83,7 +84,7 @@ class InspectedServer:
     `attempts` counts connections and `requests` lists what arrived after a completed TLS handshake, so a test can
     tell "the tool rejected the certificate" from "the tool never connected"."""
 
-    def __init__(self, pki, respond=None):
+    def __init__(self, pki, respond=None, address="127.0.0.1"):
         outer = self
         self.attempts, self.requests = 0, []
         self.respond = respond or (lambda handler: (404, "text/plain", b"not found\n"))
@@ -124,7 +125,7 @@ class InspectedServer:
             def handle_error(self, request, client_address):
                 pass          # a refused certificate is an expected outcome
 
-        self.server = Server(("127.0.0.1", 0), Handler)
+        self.server = Server((address, 0), Handler)
         self.port = self.server.server_address[1]
         self.url = "https://127.0.0.1:%d" % self.port
         self.localhost = "https://localhost:%d" % self.port     # for tools that do not match IP addresses

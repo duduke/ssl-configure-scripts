@@ -11,6 +11,9 @@ import ns_tools_common as c
 import ns_tools_manage as m
 
 
+SNOWFLAKE = "Driver=%s;Server=localhost;Port=%d;Account=x;uid=u;pwd=p;login_timeout=10"
+
+
 class SystemTest(unittest.TestCase):
     def setUp(self):
         if not SYSTEM_TESTS:
@@ -127,6 +130,75 @@ class LinuxStore(SystemTest):
         self.assertEqual(self.traces(), 0)
         self.assertEqual(list(m._undo_linux_store()), [])
 
+    def other_machine(self, *names, address=None):
+        """A server that this machine reaches under other names than localhost."""
+        pki = Pki(os.path.join(temp_dir(self), "pki"), names=names)
+        server = InspectedServer(pki, address="0.0.0.0")
+        self.addCleanup(server.close)
+        address = address or subprocess.run(["hostname", "-I"], stdout=subprocess.PIPE, text=True).stdout.split()[0]
+        hosts = read("/etc/hosts")
+        self.addCleanup(write, "/etc/hosts", hosts)
+        write("/etc/hosts", hosts + "\n" + "".join("%s %s\n" % (address, name) for name in names))
+        return pki, server
+
+    def test_docker_after_a_restart(self):
+        if not shutil.which("dockerd") or subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            self.skipTest("Docker is not running")
+        pki, server = self.other_machine("nstest.example")
+        pull = ["docker", "pull", "nstest.example:%d/x" % server.port]
+
+        def requests():
+            server.reset()
+            self.output = subprocess.run(pull, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+            self.assertGreater(server.attempts, 0, self.output)
+            return server.requests
+        self.assertEqual(requests(), [])
+        self.assertEqual(m.judge(1, self.output)[0], "fail", self.output)
+        self.addCleanup(self.remove)
+        status, detail = c.apply_tool(next(t for t in c.TOOLS if t["method"] == "linux_store"), pki.bundle)
+        self.assertEqual(status, "ok")
+        self.assertIn("restart Docker", detail)
+        subprocess.run(["systemctl", "restart", "docker"], check=True)
+        self.assertTrue(requests(), self.output)
+
+    def test_azure_storage_explorer(self):
+        """NS_TEST_STORAGE_EXPLORER is the unpacked application. When it starts, it looks for news on these sites."""
+        folder = os.environ.get("NS_TEST_STORAGE_EXPLORER") or self.skipTest("Storage Explorer is not installed")
+        pki, server = self.other_machine("raw.githubusercontent.com", "aka.ms", "www.microsoft.com", address="127.0.0.2")
+        # the application expects port 443, which another program may hold (it did on a GitHub runner)
+        redirect = ["OUTPUT", "-p", "tcp", "-d", "127.0.0.2", "--dport", "443", "-j", "REDIRECT", "--to-ports", str(server.port)]
+        subprocess.run(["iptables", "-t", "nat", "-I"] + redirect, check=True)
+        self.addCleanup(subprocess.run, ["iptables", "-t", "nat", "-D"] + redirect)
+        env = clean_env(self.home, XDG_CONFIG_HOME=os.path.join(self.home, ".config"))
+
+        def start():
+            server.reset()
+            r = subprocess.run(["timeout", "-k", "5", "40", "dbus-run-session", "--", "sh", "-c",      # it needs an unlocked keyring
+                                "echo x | gnome-keyring-daemon --unlock --components=secrets; "
+                                'exec xvfb-run -a "$0" --no-sandbox', os.path.join(folder, "StorageExplorerExe")],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            self.assertGreater(server.attempts, 0, r.stdout[-3000:])
+            return server.requests
+        self.assertEqual(start(), [])
+        with mock.patch.dict(os.environ, env, clear=True):
+            status, detail = c.storage_explorer_configure(pki.bundle)
+            self.assertEqual(status, "ok", detail)
+            self.assertTrue(start())
+            self.assertEqual([step.run()[1] for step in m._undo_storage_explorer()], ["undone"])
+        self.assertEqual(start(), [])
+
+    def test_snowflake_odbc(self):
+        if not shutil.which("isql") or not c.snowflake_settings():
+            self.skipTest("the Snowflake ODBC driver 3.x is not installed")
+        connect = ["isql", "-v", "-k", SNOWFLAKE % ("/usr/lib/snowflake/odbc/lib/libSnowflake.so", self.server.port)]
+        before = read(c.snowflake_settings()[0])
+        self.assertFalse(self.reaches_server(connect), self.output)
+        for _ in range(2):
+            self.assertEqual(c.snowflake_configure(self.pki.bundle)[0], "ok")
+        self.assertTrue(self.reaches_server(connect), self.output)
+        self.assertEqual([step.run()[1] for step in m._undo_snowflake()], ["undone"])
+        self.assertEqual(read(c.snowflake_settings()[0]), before)
+
     @staticmethod
     def debian_java():
         return os.path.exists("/etc/ca-certificates/update.d/jks-keystore") and shutil.which("keytool")
@@ -142,7 +214,7 @@ class LinuxStore(SystemTest):
         return len(names) + java.count("debian:netskope-")
 
     def remove(self):
-        for folder in ("/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors"):
+        for folder in ("/usr/local/share/ca-certificates", "/etc/pki/trust/anchors", "/etc/pki/ca-trust/source/anchors"):
             for name in ("netskope-intermediate", "netskope-root"):
                 for ext in (".crt", ".pem"):
                     if os.path.exists(os.path.join(folder, name + ext)):
@@ -177,6 +249,35 @@ class WindowsMachine(SystemTest):
         for cmd, env in commands:
             with self.subTest(cmd[0]):
                 self.assertTrue(self.reaches_server(cmd, **env), self.output)
+
+    def test_snowflake_odbc(self):
+        if not c.snowflake_settings():
+            self.skipTest("the Snowflake ODBC driver 3.x is not installed")
+        connect = ["powershell", "-NoProfile", "-Command", "$c = New-Object System.Data.Odbc.OdbcConnection '%s'; "
+                   "try { $c.Open() } catch { $_.Exception.Message }" % (SNOWFLAKE % ("{SnowflakeDSIIDriver}", self.server.port))]
+        before = c.snowflake_registry(c.SNOWFLAKE_KEYS[0])
+        with mock.patch.dict(os.environ, USERPROFILE=self.home):
+            self.assertFalse(self.reaches_server(connect), self.output)
+            for _ in range(2):
+                self.assertEqual(c.snowflake_configure(self.pki.bundle)[0], "ok")
+            self.assertTrue(self.reaches_server(connect), self.output)
+            self.assertEqual({step.run()[1] for step in m._undo_snowflake()}, {"undone"})
+        self.assertEqual(c.snowflake_registry(c.SNOWFLAKE_KEYS[0]), before)
+
+    def test_arduino(self):
+        if not c.arduino_folders():
+            self.skipTest("Arduino IDE 1.x is not installed")
+        fetch = [os.path.join(c.arduino_folders()[0], "arduino_debug.exe"), "--pref", "sketchbook.path=" + self.home, "--pref",
+                 "boardsmanager.additional.urls=%s/package_x_index.json" % self.server.url, "--install-boards", "x:y"]
+        self.trust_in_windows()
+        self.assertFalse(self.reaches_server(fetch), self.output)
+        before = [read(path) for path in c.arduino_files()]
+        with mock.patch.dict(os.environ, USERPROFILE=self.home):
+            for _ in range(2):
+                self.assertEqual(c.arduino_configure(self.pki.bundle)[0], "ok")
+            self.assertTrue(self.reaches_server(fetch), self.output)
+            self.assertEqual({step.run()[1] for step in m._undo_arduino()}, {"undone"})
+        self.assertEqual([read(path) for path in c.arduino_files()], before)
 
     def test_winget(self):
         if not c.find_exe("winget"):

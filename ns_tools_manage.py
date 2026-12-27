@@ -55,24 +55,19 @@ def _describe(what, previous):
 
 
 def _undo_profiles():
-    start, end = c.PROFILE_MARKERS
     for path in c.shell_profiles():
-        text = c.read_text(path)
-        if start not in text:
-            continue
+        if c.PROFILE_MARKERS[0] in c.read_text(path):
+            yield Step("Environment variables", "block removed from %s" % path, lambda path=path: _remove_block(path))
 
-        def remove(path=path, text=text):
-            before, rest = text.split(start, 1)
-            if end not in rest:
-                return "the end marker is missing; remove the netskope-dev-tools block by hand"
-            after = rest.split(end, 1)[1]
-            # the block was added as "\n" + block + "\n"
-            text = (before[:-1] if before.endswith("\n") else before) + (after[1:] if after.startswith("\n") else after)
-            if text or os.path.islink(path):
-                c.write_text(path, text)
-            else:
-                os.unlink(path)
-        yield Step("Environment variables", "block removed from %s" % path, remove)
+
+def _remove_block(path):
+    text = c.without_block(c.read_text(path))
+    if text is None:
+        return "the end marker is missing; remove the netskope-dev-tools block by hand"
+    if text or os.path.islink(path):
+        c.write_text(path, text)
+    else:
+        os.unlink(path)
 
 
 def _undo_windows_env():
@@ -197,6 +192,73 @@ def _section(lines, start):
         yield line
 
 
+def _recorded(prefix):
+    """The files or places that this script has changed for one tool, whether or not the tool is still there."""
+    return sorted(key[len(prefix) + 1:] for key in c.load_state() if key.startswith(prefix + ":"))
+
+
+def _undo_gradle():
+    for path in _recorded("gradle"):
+        def restore(path=path):
+            if c.PROFILE_MARKERS[0] in c.read_text(path):
+                problem = _remove_block(path)
+                if problem:
+                    return problem
+            if os.path.exists(c.gradle_store(path)):
+                os.unlink(c.gradle_store(path))
+            _forget("gradle:" + path)
+        yield Step("Android Studio (Gradle)", "trust store removed from %s" % path, restore)
+
+
+def _undo_jetbrains():
+    for config in c.jetbrains_configs():
+        if os.path.exists(c.jetbrains_store(config)):
+            call = c.jetbrains_call(config)
+            for step in _undo_java_store(call, "JetBrains IDEs", " from " + os.path.basename(config)) if call else []:
+                yield step
+
+
+def _undo_storage_explorer():
+    for config in _recorded("storage_explorer"):
+        def restore(config=config):
+            for path in c.storage_explorer_files(config):
+                if os.path.exists(path):
+                    os.unlink(path)
+            _forget("storage_explorer:" + config)
+        yield Step("Azure Storage Explorer", "certificates removed from %s" % os.path.join(config, "certs"), restore)
+
+
+def _undo_arduino():
+    for path in _recorded("arduino"):
+        def restore(path=path):
+            if os.path.exists(path):
+                lines = c.read_text(path).splitlines(True)
+                c.write_text(path, "".join(l for l in lines if l.strip() not in c.ARDUINO_OPTIONS))
+            _forget("arduino:" + path)
+        yield Step("Arduino IDE 1.x", "options removed from %s" % path, restore)
+
+
+def _undo_snowflake():
+    if c.OS != "win":
+        for path in c.snowflake_settings():
+            text = c.read_text(path)
+            if c.snowflake_restore(text) != text:
+                yield Step("Snowflake ODBC", "CABundleFile restored in %s" % path,
+                           lambda path=path, text=text: c.write_text(path, c.snowflake_restore(text)))
+        return
+    for place in _recorded("snowflake"):
+        record, current = c.load_state()["snowflake:" + place], c.snowflake_registry(place)
+        if not c.is_ours(current, record):                 # changed since, or the driver is gone
+            continue
+
+        def restore(place=place, previous=record["previous"]):
+            problem = _checked(["reg", "add", place, "/v", "CABundleFile", "/t", "REG_SZ", "/d", previous, "/f"])
+            if not problem:
+                _forget("snowflake:" + place)
+            return problem
+        yield Step("Snowflake ODBC", _describe("CABundleFile", record["previous"]), restore)
+
+
 def _undo_java():
     call = c.java_keytool()
     return _undo_java_store(call, "Java (keystore)") if call else []
@@ -267,13 +329,15 @@ def undo_steps(machine=True, personal=True):
                     yield Step(tool["name"], "could not read its setting", lambda e=e: str(e))
         for step in _undo_hgrc():
             yield step
-        for step in _undo_curlrc():
-            yield step
+        for undo_files in (_undo_curlrc, _undo_gradle, _undo_storage_explorer, _undo_jetbrains):
+            for step in undo_files():
+                yield step
         if not machine and "keytool" in methods:
             for step in _undo_user_java():
                 yield step
     if machine:
-        undo = dict(keytool=_undo_java, linux_store=_undo_linux_store, winget=_undo_winget)
+        undo = dict(keytool=_undo_java, linux_store=_undo_linux_store, winget=_undo_winget, arduino=_undo_arduino,
+                    snowflake=_undo_snowflake)
         for method in undo:
             if method in methods:
                 for step in undo[method]():
@@ -295,7 +359,7 @@ CERT_ERROR = re.compile(
     r"certificate[ _]verify[ _]failed|unable to get (local )?issuer|self[- _]signed certificate|SELF_SIGNED_CERT"
     r"|UNABLE_TO_(GET_ISSUER|VERIFY_LEAF)|\bx509:|PKIX path|UNTRUSTED_ROOT|issuer is not trusted|unknown authority"
     r"|SSL certificate problem|SSL peer certificate|certificate error|certificate verification failed|SSL validation failed"
-    r"|SSLCertVerificationError|revocation|CERT_TRUST|certificate chain|unknown issuer|invalid peer certificate", re.I)
+    r"|SSLCertVerificationError|revocation|CERT_TRUST|certificate chain|unknown issuer|invalid peer certificate|certificate is not trusted", re.I)
 NETWORK_ERROR = re.compile(
     r"could ?n[o']t resolve|cannot resolve|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|no such host"
     r"|name or service not known|temporary failure in name|getaddrinfo|connection refused|connection reset|unreachable"
@@ -303,6 +367,18 @@ NETWORK_ERROR = re.compile(
 GENERIC_URL = "https://example.com/"
 
 PYTHON_FETCH = "import requests, sys; requests.get(sys.argv[1], timeout=30)"
+OPENAI_FETCH = """import openai, sys
+try:
+    openai.OpenAI(api_key="none", base_url=sys.argv[1], max_retries=0, timeout=30).models.list()
+except openai.APIStatusError:
+    pass          # an answer, such as "invalid key"
+"""
+NUGET_PROJECT = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences></PropertyGroup>
+  <ItemGroup><PackageReference Include="NuGet.Frameworks" Version="6.0.0" /></ItemGroup>
+</Project>
+"""
 NODE_FETCH = ("require('https').get(process.argv[1], r => r.resume())"
               ".on('error', e => { console.error(e.message); process.exit(1) })")
 JAVA_FETCH = """public class Fetch { public static void main(String[] a) throws Exception {
@@ -323,6 +399,8 @@ def _git_control(cmd, public_only, folder):
 # more_urls    : tried in turn when Netskope does not inspect `url`
 # control      : makes the command trust only public certificates; if it still connects, the site is not inspected
 # user_file    : the setting is a file in the user's profile, which SYSTEM would look for in its own
+# as_root      : on Linux, when the script runs as root for a user, this check stays with root
+# skip         : (pattern, reason) pairs; output that means the check could not be made at all
 # reached      : output that proves an answer arrived although the command failed (no account, no such project, ...)
 CHECKS = [
     dict(label="OpenSSL", entry="OpenSSL", cmd=["openssl", "s_client", "-brief", "-verify_return_error", "-connect", "{host}"]),
@@ -334,7 +412,9 @@ CHECKS = [
     dict(label="cURL", entry="cURL", cmd=["curl", "-sS", "-o", os.devnull, "{url}"], user_file=True),
     dict(label="Git", entry="Git", cmd=["git", "ls-remote", "{url}", "HEAD"], url="https://github.com/git/git.git",
          more_urls=["https://gitlab.com/gitlab-org/gitlab-test.git"], control=_git_control, env=dict(GIT_TERMINAL_PROMPT="0"), reached=r"not found|returned error: \d+|could not read Username"),
-    dict(label="Python Requests", entry="Python Requests", cmd=["python3", "-c", PYTHON_FETCH, "{url}"], python=True),
+    dict(label="Python Requests", entry="Python Requests", cmd=["python3", "-c", PYTHON_FETCH, "{url}"], python="requests"),
+    dict(label="OpenAI for Python", entry="OpenAI for Python", cmd=["python3", "-c", OPENAI_FETCH, "{url}"], python="openai",
+         optional=True, url="https://api.openai.com/v1"),
     dict(label="pip", entry="Python Requests", cmd=["pip", "download", "--no-deps", "--no-cache-dir", "--retries", "1",
                                                     "--disable-pip-version-check", "-d", "{dir}", "six"],
          reached=r"HTTP error 40\d|40\d Client Error|No matching distribution"),
@@ -367,7 +447,18 @@ CHECKS = [
     dict(label="Conda", entry="Conda", cmd=["conda", "search", "--override-channels", "-c", "{url}", "netskope-verify"],
          url="https://conda.anaconda.org/netskope-verify", env=dict(CONDA_REMOTE_MAX_RETRIES="0"),
          reached=r"HTTP (404|403|401)|PackagesNotFound|UnavailableInvalidChannel"),
-    dict(label="Mercurial", entry="Mercurial", cmd=["hg", "identify", "{url}"], url="https://www.mercurial-scm.org/repo/hello",
+    # restores into the temporary folder, so that nothing is left behind and no earlier download hides the answer;
+    # without its background process, which .NET 11 keeps running with the certificates it had when it started
+    dict(label="NuGet", entry="NuGet", cmd=["dotnet", "restore", "{dir}/nuget.csproj"], needs="dotnet",
+         env=dict(NUGET_PACKAGES="{dir}/packages", NUGET_HTTP_CACHE_PATH="{dir}/cache", DOTNET_CLI_TELEMETRY_OPTOUT="1",
+                  DOTNET_NOLOGO="1", MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0",
+                  NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT="1"), reached=r"NU110[1-3]|\b40[134]\b"),
+    # the search goes through Docker's background service, which is what pulls images
+    dict(label="Docker", entry="Docker", cmd=["docker", "search", "--limit", "1", "hello-world"], reached=r"status code:? \d+|toomanyrequests",
+         as_root=True, skip=[(r"permission denied", "this user may not use Docker; run --verify with sudo to check it"),
+                             (r"docker daemon running|docker daemon is not running|connect to the docker (API|daemon)|error during connect",
+                              "Docker is not running")]),
+    dict(label="Mercurial", entry="Mercurial", cmd=["hg", "identify", "{url}"], url="https://foss.heptapod.net/mercurial/mercurial-devel",
          user_file=True,
          reached=r"HTTP Error \d+|does not appear to be an hg repo"),
     dict(label="Cargo", entry="Cargo", cmd=["cargo", "search", "--limit", "1", "serde", "--index", "sparse+{url}"],
@@ -421,19 +512,21 @@ def _usable(check, env):
     if check.get("yarn"):
         major = c.yarn_major()
         return major is not None and (major >= 2) == (check["yarn"] == 2)
+    if check.get("needs") == "dotnet":           # the runtime alone has no restore command
+        return bool(c.run(["dotnet", "--list-sdks"], env=env).stdout.strip())
     if check.get("needs") == "java11":           # older versions cannot run a source file, and a JRE has no compiler
         r = c.run(["java", "--list-modules"], env=env)
         return r.returncode == 0 and "jdk.compiler" in r.stdout
     return True
 
 
-def find_python(env):
-    """(name, has_requests) of the Python to check: the first that has Requests, else the first that runs at all.
+def find_python(env, package):
+    """(name, has_package) of the Python to check: the first that has the package, else the first that runs at all.
     Finding the file is not enough: Windows ships python.exe and python3.exe placeholders that only open the Store."""
     working = None
     for name in ("python", "python3", "py") if c.OS == "win" else ("python3", "python"):
         try:
-            if c.run([name, "-c", "import requests"], env=env, timeout=60).returncode == 0:
+            if c.run([name, "-c", "import " + package], env=env, timeout=60).returncode == 0:
                 return name, True
             if not working and c.run([name, "-c", "print('runs')"], env=env, timeout=60).stdout.strip() == "runs":
                 working = name
@@ -447,10 +540,12 @@ def run_check(check, env, bundle=None):
     With `bundle`, a tool that connects only counts as ok if the site it reached is not known to be left uninspected."""
     cmd = list(check["cmd"])
     if check.get("python"):
-        cmd[0], has_requests = find_python(env)
-        if cmd[0] and not has_requests:
-            return check["label"], "skipped", "%s has no requests package%s" % (
-                cmd[0], " that SYSTEM can see (a user's own packages are hidden from it)" if c.is_windows_system() else "")
+        cmd[0], has_package = find_python(env, check["python"])
+        if cmd[0] and not has_package:
+            if check.get("optional"):
+                return None
+            return check["label"], "skipped", "%s has no %s package%s" % (
+                cmd[0], check["python"], " that SYSTEM can see (a user's own packages are hidden from it)" if c.is_windows_system() else "")
     if not cmd[0] or not c.find_exe(cmd[0]):
         return None
     extra = check.get("env", {})                 # npm accepts its variables in any case, so NPM_CONFIG_CACHE must give way
@@ -479,11 +574,15 @@ def _run_check(check, env, bundle):
         c.write_text(os.path.join(folder, "Fetch.java"), JAVA_FETCH)
         c.write_text(os.path.join(folder, "package.json"), '{"name": "ns-verify", "private": true}')
         c.write_text(os.path.join(folder, "yarn.lock"), "")
+        c.write_text(os.path.join(folder, "nuget.csproj"), NUGET_PROJECT)
         for old, new in (("{url}", url), ("{dir}", folder), ("{host}", "%s:%d" % (host.hostname, host.port or 443))):
             cmd = [arg.replace(old, new) for arg in cmd]
             env = {name: value.replace(old, new) if name in check.get("env", {}) else value for name, value in env.items()}
         r = c.run(cmd, env=env, cwd=folder, timeout=90)
         status, detail = judge(r.returncode, r.stdout + "\n" + r.stderr, check.get("reached"))
+        for pattern, reason in check.get("skip", []) if status == "unknown" else []:
+            if re.search(pattern, r.stdout + r.stderr, re.I):
+                return check["label"], "skipped", reason
         if status == "ok" and bundle and not _site_inspected(check, cmd, env, folder, bundle):
             status = "uninspected"
     except subprocess.TimeoutExpired:
@@ -532,12 +631,14 @@ def is_inspected(bundle, url=GENERIC_URL):
         return None
 
 
-def verify(selected=None, bundle=None):
+def verify(selected=None, bundle=None, as_root=None):
     """Yield (label, status, detail) for the installed tools; `selected`: only those of these TOOLS entries; `bundle`:
-    used to tell whether Netskope inspects the sites they connect to."""
+    used to tell whether Netskope inspects the sites they connect to; `as_root`: only the checks marked so, or only the others."""
     env = new_terminal_env()
-    names = [t["name"] for t in c.tools_for_this_os() if selected is None or t["name"] in selected]
+    names = [t["name"] for t in c.tools_for_this_os() if selected is None or c.named_in(t, selected)]
     for check in CHECKS:
+        if as_root is not None and as_root != bool(check.get("as_root")):
+            continue
         if any(name.startswith(check["entry"]) if check["entry"] != "Git" else name == "Git" for name in names):
             row = run_check(check, env, bundle)
             if row:
@@ -572,7 +673,12 @@ def report_verify(bundle, selected=None, user=None, quiet=False):
     elif inspected is None:
         c.log("WARNING: could not tell whether this connection is inspected.", quiet=quiet)
     rows = []
-    source = c.run_as_user(user, lambda: verify(selected, bundle)) if user else verify(selected, bundle)
+    if user and c.OS == "linux":          # Docker's service belongs to root there, and most users may not talk to it
+        source = c.run_as_user(user, lambda: verify(selected, bundle, False)) + list(verify(selected, bundle, True))
+    elif user:
+        source = c.run_as_user(user, lambda: verify(selected, bundle))
+    else:
+        source = verify(selected, bundle)
     for row in source:
         rows.append(row)
         c.log("[%s] %s - %s" % (row[1].upper(), row[0], row[2]), quiet=quiet)

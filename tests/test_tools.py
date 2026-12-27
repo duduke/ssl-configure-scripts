@@ -10,8 +10,9 @@ Missing tools are skipped. List tools in NS_TEST_REQUIRE (comma-separated, or "a
 import json, os, re, shutil, subprocess, sys, unittest
 from unittest import mock
 
-from tests.support import InspectedServer, MACOS, Pki, REPO, SYSTEM_TESTS, WINDOWS, clean_env, temp_dir, write
+from tests.support import InspectedServer, MACOS, Pki, REPO, SYSTEM_TESTS, WINDOWS, clean_env, read, temp_dir, write
 import ns_tools_common as c
+import ns_tools_manage as m
 
 REQUIRED = {t.strip() for t in os.environ.get("NS_TEST_REQUIRE", "").split(",") if t.strip()}
 TIMEOUT = 150
@@ -27,7 +28,7 @@ VERIFY = ("import json, sys; sys.path.insert(0, sys.argv[1]); import ns_tools_ma
           "for k in m.CHECKS if k['label'] == label]; print('RESULT=' + json.dumps([r for r in rows if r]))")
 # Uninstalls only from the test's own folders: the machine's real certificate stores are out of bounds.
 UNDO = ("import json, os, sys; sys.path.insert(0, sys.argv[1]); import ns_tools_manage as m; "
-        "m._undo_linux_store = m._undo_winget = lambda: []; "
+        "m._undo_linux_store = m._undo_winget = m._undo_arduino = m._undo_snowflake = lambda: []; "
         "m._undo_java = m._undo_java if 'nstest-' in os.environ.get('JAVA_HOME', '') else lambda: []; "
         "print('RESULT=' + json.dumps(m.uninstall()))")
 
@@ -208,6 +209,60 @@ class RealTools(unittest.TestCase):
         self.check([python, "-c", "import requests, sys; requests.get(sys.argv[1])", self.server.url + "/requests"],
                    entry("Python Requests"),
                    verify="Python Requests")
+
+    def test_openai_for_python(self):
+        python = os.environ.get("NS_TEST_PYTHON", sys.executable)
+        if subprocess.run([python, "-c", "import openai"], stderr=subprocess.DEVNULL).returncode:
+            self.need("openai", "no-such-tool")
+        self.check([python, "-c", "import openai, sys; openai.OpenAI(api_key='x', base_url=sys.argv[1], max_retries=0).models.list()",
+                    self.server.url + "/v1"], entry("OpenAI for Python"), verify=dict(label="OpenAI for Python", url=self.server.url + "/v1"))
+
+    def test_nuget(self):
+        if WINDOWS or MACOS:
+            self.skipTest(".NET uses the OS store on this system")
+        self.need("dotnet")
+        write(os.path.join(self.home, ".nuget", "NuGet", "NuGet.Config"),
+              '<configuration><packageSources><clear/><add key="x" value="%s/v3/index.json"/></packageSources></configuration>'
+              % self.server.url)
+        project = write(os.path.join(self.work, "x.csproj"), m.NUGET_PROJECT)
+        self.check(["dotnet", "restore", project], entry("NuGet"),
+                   env=dict(DOTNET_CLI_TELEMETRY_OPTOUT="1", MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0"),
+                   verify="NuGet")
+
+    def test_swift_package_manager(self):
+        self.need("swift")
+        write(os.path.join(self.work, "Package.swift"), '// swift-tools-version:5.5\nimport PackageDescription\n'
+              'let package = Package(name: "x", dependencies: [.package(url: "%s/repo.git", from: "1.0.0")])\n' % self.server.url)
+        self.check(["swift", "package", "--disable-sandbox", "resolve"], "Git")
+
+    @unittest.skipUnless(MACOS, "macOS only")
+    def test_sourcetree(self):
+        """Sourcetree runs Git without the shell's variables, so Git's own configuration must be enough."""
+        self.need("git")
+        self.check(["git", "ls-remote", self.server.url + "/repo.git"], entry("Sourcetree"))
+
+    def test_jetbrains_ide(self):
+        """NS_TEST_JETBRAINS is the folder of an unpacked IDE. Its plugin installer runs without a window."""
+        folder = os.environ.get("NS_TEST_JETBRAINS")
+        if WINDOWS or MACOS or not folder:
+            self.need("jetbrains", "no-such-tool")
+        self.check([os.path.join(folder, json.loads(read(os.path.join(folder, "product-info.json")))["launch"][0]["launcherPath"]), "installPlugins", "org.example.none", self.server.url + "/plugins"],
+                   entry("JetBrains IDEs"), env=dict(XDG_CONFIG_HOME=os.path.join(self.home, ".config"),
+                                                     XDG_CACHE_HOME=os.path.join(self.home, ".cache")))
+
+    def test_android_studio_gradle(self):
+        """Android Studio's Gradle differs from the command-line one only in the Java it runs on."""
+        self.need("gradle")
+        extra = dict(GRADLE_USER_HOME=os.path.join(self.home, ".gradle"))       # Java does not look at HOME
+        env = clean_env(self.home, **extra)
+        with mock.patch.dict(os.environ, env, clear=True):
+            os.makedirs(os.path.join(c.app_config_dir(), "Google", "AndroidStudio2026.2"))
+        write(os.path.join(self.work, "settings.gradle"), "")
+        write(os.path.join(self.work, "build.gradle"), "repositories { maven { url = '%s/m2' } }\n"
+              "configurations { x }\ndependencies { x 'a:b:1' }\ntasks.register('fetch') { doLast { configurations.x.files } }\n"
+              % self.server.url)
+        # a background process would keep the output open, and on Windows the test would wait for it for hours
+        self.check(["gradle", "--no-daemon", "-q", "fetch"], entry("Android Studio"), env=extra)
 
     def test_pip(self):
         self.need("pip")          # pip 25.1 on Python 3.14 crashes on an IP address
