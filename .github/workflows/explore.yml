@@ -11,22 +11,30 @@ jobs:
     steps:
       - run: |
           cd $RUNNER_TEMP; mkdir se; curl -fsSL https://github.com/microsoft/AzureStorageExplorer/releases/latest/download/StorageExplorer-linux-x64.tar.gz | tar xz -C se
-          cd se/resources/app; grep -m1 '"version"' package.json
-          python3 - <<'P'
-          import re
-          for f in ('out/app/index.js','out/app/renderer/index.js'):
-              t=open(f,encoding='utf-8',errors='replace').read()
-              for m in list(re.finditer(r'addCAs',t))[:6]: print(f,m.start(),t[max(0,m.start()-900):m.start()+500].replace('\n',' ')); print('-----')
-          P
-          sudo apt-get install -y -q tcpdump xvfb >/dev/null 2>&1
+          sudo apt-get install -y -q tcpdump xvfb libsecret-1-0 gnome-keyring dbus-x11 2>&1 | tail -1
           sudo tcpdump -l -n -i any port 53 > $RUNNER_TEMP/dns 2>/dev/null &
-          cd $RUNNER_TEMP/se; (timeout 60 xvfb-run -a ./StorageExplorerExe --no-sandbox 2>&1 | tail -20) || true
+          cd $RUNNER_TEMP/se; (timeout 60 dbus-run-session -- bash -c 'echo x | gnome-keyring-daemon --unlock --components=secrets; xvfb-run -a ./StorageExplorerExe --no-sandbox' 2>&1 | tail -20) || true
           grep -oE "(A|AAAA)\? [^ ]+" $RUNNER_TEMP/dns | sort | uniq -c
-          ls -R ~/.config/StorageExplorer | head -30
   jb:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - run: |
           cd $RUNNER_TEMP; mkdir py; curl -fsSL "https://data.services.jetbrains.com/products/download?code=PY&platform=linux" | tar xz -C py --strip-components=1
-          timeout 100 py/bin/pycharm installPlugins org.example https://self-signed.badssl.com/ >/dev/null 2>&1; find ~/.cache/JetBrains ~/.config/JetBrains ~/.local/share/JetBrains | head -40; cat ~/.cache/JetBrains/*/.home
+          timeout 100 py/bin/pycharm installPlugins org.example https://self-signed.badssl.com/ >/dev/null 2>&1 || true; find ~/.cache/JetBrains ~/.config/JetBrains ~/.local/share/JetBrains | head -40 || true; cat ~/.cache/JetBrains/*/.home
+  sflinux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: |
+          cd $RUNNER_TEMP; for p in linux win64 mac64 macuniversal; do echo "== $p"; curl -s https://sfc-repo.snowflakecomputing.com/odbc/$p/index.html | grep -o 'href="[34][^"]*"' | head -8 | tr '\n' ' '; done
+          for p in linux win64 macuniversal; do for v in $(curl -s https://sfc-repo.snowflakecomputing.com/odbc/$p/index.html | grep -oE 'href="[4][^"/]*' | cut -c7- | head -1) 3.4.1; do echo "== $p $v"; curl -s https://sfc-repo.snowflakecomputing.com/odbc/$p/$v/index.html | grep -oE 'href="[^"]*"' | head -14; done; done
+          curl -fsSLO https://sfc-repo.snowflakecomputing.com/odbc/linux/3.4.1/snowflake-odbc-3.4.1.x86_64.deb && sudo apt-get install -y -q unixodbc ./snowflake-odbc-3.4.1.x86_64.deb 2>&1 | tail -2
+          dpkg -L snowflake-odbc; cat $(dpkg -L snowflake-odbc | grep simba); cat /etc/odbcinst.ini
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout k -out crt -subj /CN=localhost -addext subjectAltName=DNS:localhost -days 5 2>/dev/null
+          (openssl s_server -accept 8443 -key k -cert crt -www > srv 2>&1 &) ; sleep 1
+          c="Driver=SnowflakeDSIIDriver;Server=localhost;Port=8443;Account=x;uid=u;pwd=p;login_timeout=10"
+          ini=$(dpkg -L snowflake-odbc | grep simba.snowflake.ini)
+          time (timeout 40 isql -v -k "$c" </dev/null | head -5 || true); cat srv | tail -5
+          sudo sed -i "s#^CABundleFile=.*#CABundleFile=$PWD/crt#" $ini; grep CAB $ini
+          time (timeout 40 isql -v -k "$c" </dev/null | head -5 || true); tail -5 srv
