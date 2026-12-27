@@ -1,0 +1,79 @@
+name: explore
+on:
+  push:
+    branches: [claude/project-thread-i4m5rt]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: storage explorer
+        run: |
+          cd $RUNNER_TEMP; mkdir se; curl -fsSL https://github.com/microsoft/AzureStorageExplorer/releases/latest/download/StorageExplorer-linux-x64.tar.gz | tar xz -C se || curl -sIL https://github.com/microsoft/AzureStorageExplorer/releases/latest | grep -i location
+          ls se se/resources se/resources/app 2>/dev/null | head -80
+          grep -rIl --include=*.js --include=*.json -E "certs\b" se/resources 2>/dev/null | grep -v node_modules | head -20
+          find se -name "*.asar" | head
+          for a in $(find se -name "*.asar"); do npx --yes @electron/asar extract $a x_$(basename $a) ; done; ls
+          grep -rhoE ".{120}[\"'/]certs[\"'/].{160}" se/resources x_* --include=*.js 2>/dev/null | sort -u | head -20
+      - name: jetbrains and android studio
+        run: |
+          cd $RUNNER_TEMP; mkdir py as
+          curl -fsSL "https://data.services.jetbrains.com/products/download?code=PY&platform=linux" | tar xz -C py --strip-components=1
+          ls py/bin py/jbr/bin; cat py/product-info.json | head -30
+          curl -fsSL https://jb.gg/android-studio-releases-list.json -o l.json
+          python3 - <<'P'
+          import json
+          for i in json.load(open('l.json'))['content']['item']:
+              if i['channel']=='Release':
+                  print(i['version'], i['build'], [d['link'] for d in i['download']]); break
+          P
+          url=$(python3 -c "
+          import json
+          print(next(d['link'] for i in json.load(open('l.json'))['content']['item'] if i['channel']=='Release' for d in i['download'] if d['link'].endswith('linux.tar.gz')))")
+          curl -fsSL $url | tar xz -C as --strip-components=1; ls as/bin as/jbr/bin; ls -la as/jbr/lib/security; grep -n "dataDirectoryName\|vendor" as/product-info.json
+          as/jbr/bin/keytool -list -storepass changeit -keystore as/jbr/lib/security/cacerts | head -4
+          timeout 100 py/bin/pycharm installPlugins org.example https://self-signed.badssl.com/ 2>&1 | tail -30; ls -R ~/.config/JetBrains | head
+          timeout 100 as/bin/studio installPlugins org.example https://self-signed.badssl.com/ 2>&1 | tail -30; ls -R ~/.config/Google | head
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults: {run: {shell: bash}}
+    steps:
+      - name: arduino
+        run: |
+          cd "$RUNNER_TEMP"; curl -fsSLO https://downloads.arduino.cc/arduino-1.8.19-windows.zip; 7z x -y arduino-1.8.19-windows.zip >/dev/null; cd arduino-1.8.19; ls; for f in *.ini; do echo "== $f"; cat -A $f; done; java/bin/java -version
+      - name: snowflake
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP"; for v in 3.13.0 3.4.1; do curl -fsSL -o sf.msi https://sfc-repo.snowflakecomputing.com/odbc/win64/$v/snowflake64_odbc-$v.msi && break; done; curl -s https://sfc-repo.snowflakecomputing.com/odbc/win64/index.html | grep -o 'href="[^"]*"' | tail -20
+          powershell -c "Start-Process msiexec -Wait -ArgumentList '/i','sf.msi','/qn'"
+          reg query 'HKLM\SOFTWARE\Snowflake' -s; reg query 'HKLM\SOFTWARE\ODBC\ODBCINST.INI' -s | grep -i -A8 snowflake; ls -R "/c/Program Files/Snowflake ODBC Driver" | head -40; head -c 300 "/c/Program Files/Snowflake ODBC Driver/etc/cacert.pem"
+      - name: studio
+        if: always()
+        run: |
+          choco install -y --no-progress androidstudio | tail -5; ls "/c/Program Files/Android/Android Studio" "/c/Program Files/Android/Android Studio/jbr/bin" | head -60; reg query 'HKLM\SOFTWARE\Android Studio' -s
+          "/c/Program Files/Android/Android Studio/jbr/bin/keytool" -list -storepass changeit -cacerts | head -4
+      - name: storage explorer
+        if: always()
+        run: |
+          choco install -y --no-progress microsoftazurestorageexplorer | tail -5
+          ls "/c/Program Files (x86)/Microsoft Azure Storage Explorer" "$LOCALAPPDATA/Programs/Microsoft Azure Storage Explorer" | head
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - run: |
+          brew install --cask android-studio | tail -3
+          A="/Applications/Android Studio.app"; H="$A/Contents/jbr/Contents/Home"; ls "$H/bin" "$H/lib/security"; ls -ld "$H/lib/security/cacerts"
+          codesign --verify --deep --strict "$A"; echo "codesign before: $?"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -out t.pem -subj /CN=t -days 5
+          "$H/bin/keytool" -importcert -noprompt -alias t -file t.pem -storepass changeit -keystore "$H/lib/security/cacerts"; echo "import $?"
+          codesign --verify --deep --strict "$A"; echo "codesign after: $?"
+          codesign --verify "$A/Contents/jbr"; echo "jbr after: $?"
+          spctl -a -vv "$A"; echo "spctl $?"
+          "$H/bin/java" -version; echo "java $?"
+      - run: |
+          brew install --cask microsoft-azure-storage-explorer | tail -3
+          ls "/Applications/Microsoft Azure Storage Explorer.app/Contents/Resources"
