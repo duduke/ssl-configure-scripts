@@ -112,6 +112,19 @@ class TenantApi(Base):
         self.assertNotIn(self.TOKEN, self.output + read(c.LOG_FILE))
         self.assertEqual(self.server.requests, ["GET " + n.CERT_API_PATH])
 
+    def test_order_is_checked_without_openssl(self):
+        root, intermediate = read(self.pki.root), read(self.pki.intermediate)
+        # one item that holds both certificates is what a real tenant returns
+        host = self.serve(lambda handler: (200, "application/json", json.dumps({"certificates": [
+            {"certificate": root, "issuer": intermediate, "purpose": "tenant_ca", "state": "active"}]}).encode()))
+        with mock.patch.dict(os.environ, PATH=""):
+            self.assertEqual(n.order_intermediate_first(n.fetch_tenant_certs(host, self.TOKEN)),
+                             ([intermediate, root], "swapped into Intermediate -> Root order"))
+            self.assertEqual(n.order_intermediate_first([intermediate, root]), ([intermediate, root], None))
+            self.assertIn("do not look like", n.order_intermediate_first([intermediate, read(self.rotated.root)])[1])
+            broken = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+            self.assertIn("could not check", n.order_intermediate_first([broken, root])[1])
+
     def test_falls_back_to_the_classic_token_header(self):
         good = self.certificates(read(self.pki.root))
         host = self.serve(lambda h: good(h) if h.headers.get("Netskope-Api-Token") == self.TOKEN else (401, "text/plain", b""))
@@ -213,6 +226,18 @@ class Versions(Base):
 
 
 class Dispatch(Base):
+    @unittest.skipIf(WINDOWS, "macOS/Linux")
+    def test_logged_in_user_from_who(self):
+        import pwd
+        account = next(a for a in pwd.getpwall() if a.pw_uid and a.pw_name not in ("loginwindow", "_mbsetupuser"))
+        for who, expected in (("root tty1\n%s seat0\n" % account.pw_name, account.pw_name),
+                              ("%d  seat0  2026-12-27\n" % account.pw_uid, account.pw_name),    # Ubuntu 26.04
+                              ("4000000000 seat0\nno-such-user tty1\n", None), ("", None)):
+            with self.subTest(who), mock.patch.object(c, "OS", "linux"), mock.patch.object(c.shutil, "which", return_value=None), \
+                    mock.patch.object(c, "run", return_value=mock.Mock(stdout=who)), mock.patch.dict(os.environ):
+                os.environ.pop("SUDO_USER", None)
+                self.assertEqual(c.logged_in_user(), expected)
+
     def test_every_entry_uses_a_known_method(self):
         known = {"env", "cmd", "curlrc", "keytool", "linux_store", "winget", "node_sysca", "yarn", "hgrc",
                  "manual", "os_store", "depends", "linux_store_hint"}
@@ -292,6 +317,8 @@ class JavaRotation(Base):
 
 
 class Uninstall(Base):
+    undo_linux_store = staticmethod(m._undo_linux_store)        # setUp replaces the original
+
     BUNDLE = "/opt/netskope/" + c.BUNDLE_NAME
 
     def setUp(self):
@@ -351,6 +378,46 @@ class Uninstall(Base):
         self.assertEqual(self.undo(), [])
         self.assertIn("/chosen/later.pem", read(c.hgrc_path()))
 
+    def test_same_file_name_elsewhere_is_restored(self):
+        """People keep their own netskope-cert-bundle.pem, for example in C:\\netskope."""
+        theirs = os.path.join(self.home, "netskope", c.BUNDLE_NAME)
+        text = "[web]\ncacerts = %s\n" % theirs
+        write(c.hgrc_path(), text)
+        for _ in range(2):
+            c.hgrc_configure(self.BUNDLE)
+        self.assertEqual([r[1] for r in self.undo()], ["undone"])
+        self.assertEqual(read(c.hgrc_path()), text)
+
+    def test_settings_without_a_record_are_kept(self):
+        os.environ["NS_BUNDLE_DIR"] = os.path.join(self.home, "store")
+        text = "[web]\ncacerts = %s\n" % os.path.join(self.home, "store", c.BUNDLE_NAME)
+        write(c.hgrc_path(), text)
+        for options in ({"dry_run": True}, {}):
+            self.assertEqual([r[1] for r in self.undo(**options)], ["kept"])
+        self.assertEqual(read(c.hgrc_path()), text)
+        self.assertEqual(self.quiet(m.report_uninstall), 0)
+        self.assertIn("Nothing to undo", self.output)
+
+    def test_os_store_needs_root(self):
+        cert = write(os.path.join(self.home, "netskope-root.crt"), "x")
+        with mock.patch.object(c, "linux_store", return_value=(self.home, ".crt", ["update-ca-certificates"])), \
+                mock.patch.object(c, "is_root", return_value=False):
+            (row,) = [step.run() for step in self.undo_linux_store()]
+        self.assertEqual(row[1], "fail")
+        self.assertIn("needs root", row[2])
+        self.assertTrue(os.path.exists(cert))
+
+    def test_system_undoes_user_files_while_nobody_is_logged_in(self):
+        os.environ["NS_BUNDLE_DIR"] = os.path.join(self.home, "store")
+        with mock.patch.object(c, "is_windows_system", return_value=True), \
+                mock.patch.object(c, "_windows_target", self.home):
+            path = c.hgrc_path()
+            self.assertTrue(c.hgrc_configure(self.BUNDLE)[0])
+            c._windows_target = None
+            self.assertEqual([step.run()[1] for step in m._undo_hgrc()], ["undone"])
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(list(m._undo_hgrc()), [])
+
     def test_curlrc(self):
         path = os.path.join(self.home, ".curlrc")
         for text in (None, "--silent\n", "--ca-native\n--silent\n"):
@@ -374,6 +441,38 @@ class Verify(Base):
             with self.subTest(output):
                 self.assertEqual(m.judge(code, output, r"HTTP 403")[0], expected)
 
+    def python_stubs(self, **stubs):
+        """Put only these on PATH: "placeholder", "bare" (no Requests) or "full" (with Requests)."""
+        folder = os.path.join(self.home, "stubs")
+        write(os.path.join(folder, "lib", "requests.py"), "def get(url, timeout): pass\n")
+        write(os.path.join(folder, "empty", "requests.py"), "raise ImportError\n")
+        for name, kind in stubs.items():
+            lib = os.path.join(folder, "lib" if kind == "full" else "empty")
+            if WINDOWS:
+                body = "@echo Python was not found; run without arguments to install from the Microsoft Store& exit /b 9009\n"
+                if kind != "placeholder":
+                    body = '@set "PYTHONPATH=%s"\n@"%s" %%*\n' % (lib, sys.executable)
+                write(os.path.join(folder, name + ".cmd"), body)
+            else:
+                body = "#!/bin/sh\necho 'Python was not found'; exit 1\n"
+                if kind != "placeholder":
+                    body = '#!/bin/sh\nPYTHONPATH="%s" exec "%s" "$@"\n' % (lib, sys.executable)
+                os.chmod(write(os.path.join(folder, name), body), 0o755)
+        os.environ["PATH"] = folder + (os.pathsep + os.path.join(os.environ["SystemRoot"], "System32") if WINDOWS
+                                       else os.pathsep + "/bin")
+
+    def test_python_placeholder_is_passed_over(self):
+        check = next(k for k in m.CHECKS if k["label"] == "Python Requests")
+        cases = [(dict(python3="placeholder", python="full"), "ok"), (dict(python3="full", python="placeholder"), "ok"),
+                 (dict(python3="bare", python="full"), "ok"), (dict(python3="placeholder", python="bare"), "skipped")]
+        for stubs, expected in cases:
+            with self.subTest(stubs):
+                self.python_stubs(**stubs)
+                row = m.run_check(check, dict(os.environ))
+                self.assertEqual(row[1], expected, row)
+        self.python_stubs(python3="placeholder", python="placeholder")
+        self.assertIsNone(m.run_check(check, dict(os.environ)))
+
     def test_every_check_belongs_to_an_entry(self):
         for check in m.CHECKS:
             self.assertTrue(any(t["name"].startswith(check["entry"]) for t in c.TOOLS), check["entry"])
@@ -385,6 +484,59 @@ class Verify(Base):
         self.assertFalse(m.is_inspected(self.rotated.bundle, server.url))
         server.close()
         self.assertIsNone(m.is_inspected(self.pki.bundle, server.url))
+
+    def git_check(self, urls, connects):
+        """Run Git's check against made-up sites. `connects(url, public_only)` says whether git gets through."""
+        def run(cmd, env=None, **options):
+            ok = connects(cmd[-2], "GIT_SSL_CAINFO" in env)
+            return subprocess.CompletedProcess(cmd, 0 if ok else 128, "", "" if ok else "SSL certificate problem")
+        check = dict(next(k for k in m.CHECKS if k["label"] == "Git"), url=urls[0], more_urls=urls[1:])
+        with mock.patch.object(c, "run", run), mock.patch.object(c, "find_exe", return_value="git"), \
+                mock.patch.object(m, "is_inspected", return_value=True):
+            return m.run_check(check, {}, self.pki.bundle)
+
+    def test_git_left_out_of_inspection_is_not_ok(self):
+        sites = ["https://a.test/x.git", "https://b.test/x.git"]
+        self.assertEqual(self.git_check(sites, lambda url, public_only: not public_only)[1], "ok")
+        self.assertEqual(self.git_check(sites, lambda url, public_only: "a.test" in url or not public_only)[1], "ok")
+        self.assertEqual(self.git_check(sites, lambda url, public_only: "a.test" in url)[1], "fail")
+        row = self.git_check(sites, lambda url, public_only: True)
+        self.assertEqual(row[1], "unknown")
+        self.assertIn("does not inspect a.test or b.test", row[2])
+
+    def test_site_that_is_not_inspected_is_not_ok(self):
+        server = InspectedServer(self.pki)
+        self.addCleanup(server.close)
+        check = dict(label="x", entry="x", cmd=[sys.executable, "-c", "pass", "{url}"], url=server.url)
+        with mock.patch.object(c, "find_exe", side_effect=lambda name: name):
+            self.assertEqual(m.run_check(check, dict(os.environ), self.pki.bundle)[1], "ok")
+            self.assertEqual(m.run_check(check, dict(os.environ), self.rotated.bundle)[1], "unknown")
+            own_site = dict(check, cmd=check["cmd"][:-1])
+            self.assertEqual(m.run_check(own_site, dict(os.environ), self.rotated.bundle)[1], "ok")
+
+    def test_system_checks_curl_with_the_users_file(self):
+        check, seen = next(k for k in m.CHECKS if k["label"] == "cURL"), []
+
+        def run(cmd, env=None, **options):
+            seen.append(env)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(c, "is_windows_system", return_value=True), mock.patch.object(c, "run", run), \
+                mock.patch.object(c, "find_exe", return_value="curl"), mock.patch.object(c, "_windows_target", self.home):
+            self.assertEqual(m.run_check(check, {})[1], "ok")
+            self.assertEqual(seen[0]["CURL_HOME"], self.home)
+            c._windows_target = None
+            self.assertEqual(m.run_check(check, {})[1], "skipped")
+
+    @unittest.skipUnless(WINDOWS, "Windows sessions")
+    def test_finds_the_user_with_a_session(self):
+        for user in c.windows_session_users():
+            self.assertRegex(user, r"^[^\\]*\\.+$")
+        me = "%s\\%s" % (os.environ["USERDOMAIN"], os.environ["USERNAME"])
+        with mock.patch.object(c, "_windows_target", None):
+            with mock.patch.object(c, "windows_session_users", return_value=[me]):
+                self.assertTrue(os.path.isdir(c.set_windows_target() or ""))
+            with mock.patch.object(c, "windows_session_users", return_value=[]):
+                self.assertIsNone(c.set_windows_target())
 
     def test_exit_codes(self):
         for statuses, code in ((["ok"], 0), (["ok", "fail", "unknown"], 1), (["ok", "unknown"], 3), ([], 3)):

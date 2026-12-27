@@ -240,6 +240,11 @@ def is_root():
     return OS != "win" and os.geteuid() == 0
 
 
+def has_user_profile():
+    """False for SYSTEM while nobody is logged in and no --user was given: there are no per-user files to work on."""
+    return not is_windows_system() or bool(_windows_target)
+
+
 def user_profile_dir():
     """The Windows profile folder that per-user files belong in."""
     if is_windows_system():
@@ -249,15 +254,56 @@ def user_profile_dir():
     return os.environ.get("USERPROFILE", os.path.expanduser("~"))
 
 
+def windows_session_users():
+    """DOMAIN\\name of everyone with a Windows session, also over Remote Desktop; sessions in use come first."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Session(ctypes.Structure):
+        _fields_ = [("id", wintypes.DWORD), ("station", wintypes.LPWSTR), ("state", ctypes.c_int)]
+
+    api = ctypes.WinDLL("wtsapi32")
+    api.WTSEnumerateSessionsW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                          ctypes.POINTER(ctypes.POINTER(Session)), ctypes.POINTER(wintypes.DWORD)]
+    api.WTSQuerySessionInformationW.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                                                ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.DWORD)]
+    api.WTSFreeMemory.argtypes, api.WTSFreeMemory.restype = [ctypes.c_void_p], None
+
+    def query(session, what):
+        text, size = wintypes.LPWSTR(), wintypes.DWORD()
+        if not api.WTSQuerySessionInformationW(None, session, what, ctypes.byref(text), ctypes.byref(size)):
+            return ""
+        try:
+            return text.value or ""
+        finally:
+            api.WTSFreeMemory(text)
+
+    sessions, count = ctypes.POINTER(Session)(), wintypes.DWORD()
+    if not api.WTSEnumerateSessionsW(None, 0, 1, ctypes.byref(sessions), ctypes.byref(count)):
+        return []
+    try:
+        states = [(sessions[i].id, sessions[i].state) for i in range(count.value)]
+    finally:
+        api.WTSFreeMemory(sessions)
+    user_name, domain_name, active, disconnected = 5, 7, 0, 4         # WTS_INFO_CLASS and WTS_CONNECTSTATE_CLASS
+    return ["%s\\%s" % (query(session, domain_name), query(session, user_name))
+            for wanted in (active, disconnected) for session, state in states
+            if state == wanted and query(session, user_name)]
+
+
 def set_windows_target(user=None):
     """Find the profile folder of `user`, or of the logged-in user. Returns it, or None."""
     global _windows_target
-    script = ("$n = $env:NS_TARGET_USER; if (-not $n) { $n = (Get-CimInstance Win32_ComputerSystem).UserName }; "
-              "if ($n) { $s = (New-Object Security.Principal.NTAccount($n)).Translate("
+    if not user:
+        user = next(iter(windows_session_users()), None)
+    if not user:
+        _windows_target = None
+        return None
+    script = ("$n = $env:NS_TARGET_USER; if ($n) { $s = (New-Object Security.Principal.NTAccount($n)).Translate("
               "[Security.Principal.SecurityIdentifier]).Value; "
               "(Get-ItemProperty \"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\$s\")"
               ".ProfileImagePath }")
-    env = dict(os.environ, NS_TARGET_USER=user or "")
+    env = dict(os.environ, NS_TARGET_USER=user)
     r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                        capture_output=True, text=True, errors="replace", env=env, timeout=60)
     path = r.stdout.strip()
@@ -278,8 +324,16 @@ def logged_in_user():
                 candidates += [row[2] for row in rows if len(row) > 2 and int(row[1]) >= 1000]
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    import pwd
     for name in candidates:
-        if name and name not in ("root", "loginwindow", "_mbsetupuser"):
+        try:
+            name = pwd.getpwnam(name or "").pw_name
+        except KeyError:
+            try:
+                name = pwd.getpwuid(int(name or "")).pw_name     # `who` of Ubuntu 26.04 prints the user ID
+            except (KeyError, ValueError, OverflowError):
+                continue
+        if name not in ("root", "loginwindow", "_mbsetupuser"):
             return name
     return None
 
@@ -294,11 +348,6 @@ def shell_env(shell, names, flags):
         return {}
     found = [line[len("NS_ENV "):].split("=", 1) for line in r.stdout.splitlines() if line.startswith("NS_ENV ")]
     return {name: value for name, value in found if value}
-
-
-def user_path(shell):
-    """PATH as the user's own shell sets it. root's PATH misses Homebrew, nvm, conda and similar."""
-    return shell_env(shell, ["PATH"], "-lic").get("PATH")
 
 
 def run_as_user(user, action):
@@ -322,9 +371,15 @@ def run_as_user(user, action):
                     del os.environ[var]
             os.environ.update(HOME=account.pw_dir, USER=user, LOGNAME=user, SHELL=shell)
             os.chdir(account.pw_dir)
-            path = user_path(shell)
-            if path:
-                os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
+            # root's PATH misses Homebrew, nvm, conda and similar, and its JAVA_HOME is not the user's
+            os.environ.pop("JAVA_HOME", None)
+            # a Linux terminal reads .bashrc on top of what logging in has set; a login shell alone can skip that file
+            for flags in ("-lic",) if OS == "mac" else ("-lic", "-ic"):
+                own = shell_env(shell, ["PATH", "JAVA_HOME"], flags)
+                if own.get("PATH"):
+                    os.environ["PATH"] = own["PATH"] + os.pathsep + os.environ.get("PATH", "")
+                if own.get("JAVA_HOME"):
+                    os.environ["JAVA_HOME"] = own["JAVA_HOME"]
             with os.fdopen(write_fd, "w", encoding="utf-8") as out:
                 for row in action():
                     out.write(json.dumps(row) + "\n")
@@ -370,10 +425,16 @@ def save_state(state):
 
 
 def is_ours(value, record):
-    """Whether a setting still holds what this script wrote, rather than something the user chose later."""
-    if not isinstance(value, str):
+    """Whether a setting still holds what this script recorded writing. A file name alone proves nothing: people also
+    point tools at a netskope-cert-bundle.pem of their own."""
+    return bool(record) and same_value(value, record.get("applied"))
+
+
+def same_value(a, b):
+    """Whether two settings are equal, or are two spellings of one path."""
+    if not isinstance(a, str) or not isinstance(b, str):
         return False
-    return bool(record and value == record.get("applied")) or os.path.basename(value) == BUNDLE_NAME
+    return a == b or os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
 def remember(key, current, applied, **extra):
@@ -381,7 +442,7 @@ def remember(key, current, applied, **extra):
     state = load_state()
     record = state.get(key)
     if is_ours(current, record):
-        state[key] = dict(record or {"previous": None}, applied=applied)
+        state[key] = dict(record, applied=applied)
     else:
         state[key] = dict(previous=current, applied=applied, **extra)
     try:
@@ -557,6 +618,9 @@ def same_cert(pem_a, pem_b):
         return False
 
 
+NO_KEYTOOL = "keytool not found"
+
+
 def java_keytool():
     """A function that runs keytool on the right keystore, or None when Java is not installed."""
     java_home = os.environ.get("JAVA_HOME")
@@ -572,18 +636,57 @@ def java_keytool():
     return lambda *args: subprocess.run([keytool] + list(args) + store, capture_output=True, text=True, errors="replace")
 
 
+def java_installations():
+    """(keystore, function that runs its keytool on it) of $JAVA_HOME and of the java on PATH. Asks java itself where it
+    lives, because the command can be a wrapper, as with jenv, asdf or mise."""
+    found = {}
+    java_home = os.environ.get("JAVA_HOME")
+    for java in (os.path.join(java_home, "bin", "java") if java_home else None, find_exe("java")):
+        if not java or not os.path.exists(java):
+            continue
+        try:
+            r = subprocess.run([java, "-XshowSettings:properties", "-version"], capture_output=True, text=True,
+                               errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        home = re.search(r"^\s*java\.home = (.+?)\s*$", r.stdout + r.stderr, re.M)
+        if not home:
+            continue
+        store = os.path.realpath(os.path.join(home.group(1), "lib", "security", "cacerts"))
+        keytool = os.path.join(home.group(1), "bin", "keytool")
+        if os.path.exists(store) and os.path.exists(keytool):
+            found.setdefault(store, keytool)
+    return [(store, lambda *args, keytool=keytool, store=store: subprocess.run(
+        [keytool] + list(args) + ["-storepass", "changeit", "-keystore", store],
+        capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)) for store, keytool in found.items()]
+
+
+USER_JAVA = "Java (the user's own)"
+
+
+def java_import_for_user(bundle):
+    """Running as the user after root's own import: yield a row for each Java of theirs that root's import did not reach,
+    for example one from SDKMAN. Never run this as root, because the user can replace these programs."""
+    for store, call in java_installations():
+        if os.access(store, os.W_OK):
+            ok, detail = java_import(bundle, call)
+            yield USER_JAVA, "ok" if ok else "fail", "%s: %s" % (store, detail)
+        elif not all(same_cert(java_stored(call, alias) or "", pem) for alias, pem in netskope_certs(bundle)):
+            yield USER_JAVA, "manual", "%s belongs to another account; import the certificates there by hand" % store
+
+
 def java_stored(call, alias):
     """PEM text of the certificate stored under an alias, or None."""
     r = call("-exportcert", "-rfc", "-alias", alias)
     return r.stdout[r.stdout.index("-----BEGIN"):] if r.returncode == 0 and "-----BEGIN" in r.stdout else None
 
 
-def java_import(bundle):
+def java_import(bundle, call=None):
     """keytool imports a single certificate per call, so import only the Netskope Intermediate and Root.
     A certificate already stored under the same alias is replaced when it differs (tenant CA rotation)."""
-    call = java_keytool()
+    call = call or java_keytool()
     if not call:
-        return False, "keytool not found"
+        return False, NO_KEYTOOL
 
     def import_cert(alias, pem):
         fd, tmp = tempfile.mkstemp(suffix=".pem")
@@ -617,6 +720,18 @@ def java_import(bundle):
     return ok_all, "; ".join(msgs)
 
 
+def fresh(update):
+    """The update command for when certificates were removed or replaced. Without --fresh, Debian's tool only looks at which
+    names are new, so it keeps links to deleted certificates and leaves the old ones in its copy for Java."""
+    return ["update-ca-certificates", "--fresh"] if update[0] == "update-ca-certificates" else update
+
+
+def linux_store_links():
+    """Links that Debian's update tool makes to the Netskope certificates and can leave behind."""
+    return [path for path in ("/etc/ssl/certs/netskope-intermediate.pem", "/etc/ssl/certs/netskope-root.pem")
+            if os.path.islink(path)]
+
+
 def linux_store():
     """(folder, file extension, update command) of the OS certificate store."""
     if shutil.which("update-ca-certificates"):
@@ -635,6 +750,8 @@ def linux_store_install(bundle):
     try:
         for name, pem in netskope_certs(bundle):
             dest = os.path.join(dest_dir, name + ext)
+            if (os.path.exists(dest) or linux_store_links()) and not same_cert(read_text(dest), pem):
+                cmd = fresh(cmd)
             with open(dest, "w", encoding="ascii") as f:
                 f.write(pem)
             os.chmod(dest, 0o644)
@@ -698,7 +815,11 @@ def yarn_configure(tool, bundle):
     if major is None:
         return False, "could not determine yarn version"
     get, set_, _ = tool_setting(tool)
-    remember(setting_key(tool, get), read_setting(tool, get), bundle)
+    key, current = setting_key(tool, get), read_setting(tool, get)
+    state = load_state()
+    if major < 2 and key not in state and any(k.endswith(":cafile") and is_ours(current, r) for k, r in state.items()):
+        current = None                # Yarn 1 only repeats npm's setting, which this script has just made
+    remember(key, current, bundle)
     r = run([arg.replace("{value}", bundle) for arg in set_], timeout=60)
     detail = "yarn %d: set %s" % (major, get[-1])
     if major >= 2:
@@ -837,7 +958,20 @@ def apply_tools(tools, bundle, user=None):
         return [(t["name"],) + apply_tool(t, bundle) for t in tools]
     machine, per_user = by_scope(tools)
     results = [(t["name"],) + apply_tool(t, bundle) for t in machine]
-    return results + (run_as_user(user, lambda: ((t["name"],) + apply_tool(t, bundle) for t in per_user)) if per_user else [])
+    java = [t["name"] for t in machine if t["method"] == "keytool"]
+
+    def personal():
+        for t in per_user:
+            yield (t["name"],) + apply_tool(t, bundle)
+        if java:
+            for row in java_import_for_user(bundle):
+                yield row
+    if per_user or java:
+        rows = run_as_user(user, personal)
+        if any(row[0] == USER_JAVA for row in rows):       # then it does not matter that root has no Java
+            results = [row for row in results if row[0] not in java or row[2] != NO_KEYTOOL]
+        results += rows
+    return results
 
 
 def by_scope(tools):

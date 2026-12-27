@@ -41,18 +41,21 @@ Options: `--bundle PATH`, `--tenant HOST`, `--all` (no per-tool questions), `--d
 
 * Endpoint: `GET https://<tenant>/api/v2/services/certs/subordinates?purpose=tenant_ca`. **It is not in Netskope's
   public documentation.** It was taken from a community script (ns-toconnor/ssl-configure-script), so confirm it
-  with Netskope before relying on it.
+  with Netskope before relying on it. It worked with one real tenant.
 * The token needs read access to `/api/v2/services/certs/subordinates`. A Bearer header is tried first, then the
   `Netskope-Api-Token` header.
 * The token is read from `NETSKOPE_API_TOKEN` or a hidden prompt. It is never written to the config, the log or the
   screen. Only the tenant host name is saved in `ns_tools_config.json`.
+* No tenant is built in. Give yours with `--tenant`, the `NETSKOPE_TENANT` variable or at the prompt; later runs reuse
+  the saved one. `ns_deploy_tools.py` never contacts a tenant: it installs the bundle you ship with it.
 * TLS verification is always on. If the call fails (bad token, wrong scope, network), the script says why and falls
   back to the manual steps.
 * `ns_deploy_tools.py` never downloads anything. Ship it the finished bundle.
 
 ## 2. MDM deployment
 Ship one folder containing `ns_deploy_tools.py`, `ns_tools_common.py`, `ns_tools_config.json`
-and `netskope-cert-bundle.pem`, then run:
+and `netskope-cert-bundle.pem`, then run one of the commands below. Add `ns_tools_manage.py` to use `--verify`
+or `--uninstall`.
 
     python ns_deploy_tools.py                     # bundle next to the script
     python ns_deploy_tools.py --bundle <path>     # or pass the bundle path
@@ -63,8 +66,11 @@ MDM agents run as root or SYSTEM, but most tools keep their settings in a person
 * **macOS/Linux as root:** the Java keystore, Linux OS store and Livepatch steps run as root. Everything else runs as
   the logged-in user, with that user's `PATH`. Use `--user NAME` to choose the account. If nobody is logged in, the
   script changes nothing and exits `2`. Use `--user root` to configure root itself.
+  If the user's `PATH` or `JAVA_HOME` leads to another Java that belongs to them, as with SDKMAN, that one is configured
+  too, running as the user. Other Java versions they have installed are not; run the script again after switching.
 * **Windows as SYSTEM:** settings become machine-wide environment variables, which apply to every user. Mercurial and
-  curl have no such variable, so their files go into the logged-in user's profile (or `--user NAME`).
+  curl have no such variable, so their files go into the profile of the logged-in user, also over Remote Desktop, or of
+  `--user NAME`. If nobody is logged in, those two fail and the rest is still done.
 * **Any other account:** the script configures the account that runs it.
 
 ## 3. Check that it works
@@ -77,8 +83,12 @@ commands hide the reason for a failure. npm, pnpm, Yarn, pip, Composer and Go us
 
 * `OK`: the tool connected. `FAIL`: it refuses the certificate. `UNKNOWN`: it got no answer for another reason, such as
   no network or a blocked site.
-* The script first checks that `https://example.com` really is inspected. If it isn't, it warns you, because every tool
-  connects then, whatever its settings.
+* A tool also connects, whatever its settings, when Netskope does not inspect the site. The script therefore checks
+  `https://example.com` first and warns you if it isn't inspected. A tool that reached such a site is `UNKNOWN`, not
+  `OK`. Git is tested by itself, because Netskope can inspect other programs and leave Git out; if GitHub isn't
+  inspected, the script tries GitLab. For gcloud and tools that use a registry, an `OK` shows only that they connect.
+* `SKIPPED`: the check could not run, because Python has no `requests` package, or because the script runs as SYSTEM and
+  has no user whose curl or Mercurial file it can check.
 * Exit codes: `0` all OK, `1` a tool refuses the certificate, `3` some tools could not be checked.
 * Not checked: WinGet, Livepatch, OCI CLI, GitLab CLI, Fastlane, Amplify, Heroku, Salesforce CLI and Shopify CLI.
 
@@ -92,8 +102,9 @@ you changed afterwards are left alone. The earlier values are kept in `~/.netsko
 installed bundle for the machine-wide variables that Windows' SYSTEM account sets.
 
 * The bundle stays, because other accounts may use it. The script prints its path so you can delete it.
-* Settings made by a version without `--uninstall` are removed too, but their earlier values were not saved.
-  Two exceptions stay: the `.curlrc` options on Windows and WinGet's certificate pinning setting.
+* It only touches settings it has a record of making. Settings made by a version without `--uninstall` have no record, so
+  they stay. The script lists those that point at the installed bundle as `KEPT`, so you can remove them by hand. The
+  block in `.bashrc` or `.zshrc` needs no record and is always removed.
 * Ubuntu Livepatch keeps its setting.
 * As root, the script undoes the settings of one user, chosen as for a deployment. Run it once per user.
 
@@ -152,6 +163,6 @@ folders. Tools that are not installed are skipped.
 variable too. GitHub Actions runs everything on Linux, macOS and Windows for each pull request, and weekly.
 
 ## Status
-The certificate download API was tested only against a local mock server. It has **not** been run against a real tenant.
+The certificate download API worked against one real tenant, from Windows. The tests use a local mock server.
 Not covered by tests: a real MDM agent, Ubuntu Livepatch (stub command only), GitLab CLI, Fastlane, Amplify, Salesforce
 CLI and Shopify CLI. Test before wide deployment.

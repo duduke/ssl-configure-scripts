@@ -210,10 +210,10 @@ class RealTools(unittest.TestCase):
                    verify="Python Requests")
 
     def test_pip(self):
-        self.need("pip")
-        self.check(["pip", "download", "--retries", "0", "--index-url", self.server.url + "/simple", "ns-test"],
+        self.need("pip")          # pip 25.1 on Python 3.14 crashes on an IP address
+        self.check(["pip", "download", "--retries", "0", "--index-url", self.server.localhost + "/simple", "ns-test"],
                    entry("Python Requests"),
-                   verify=dict(label="pip", extra=dict(PIP_INDEX_URL=self.server.url + "/simple")))
+                   verify=dict(label="pip", extra=dict(PIP_INDEX_URL=self.server.localhost + "/simple")))
 
     def test_azure_cli(self):
         self.need("az")
@@ -271,6 +271,12 @@ class RealTools(unittest.TestCase):
         self._yarn("yarn-berry", lambda major: major >= 2, ["yarn", "npm", "info", "zz"],
                    env=dict(YARN_NPM_REGISTRY_SERVER=self.server.url, YARN_HTTP_RETRY="0", YARN_ENABLE_TELEMETRY="0"))
 
+    SHARED_YARN = "root's Yarn 1 ignores HOME and writes to /usr/local/share; set NS_TEST_SYSTEM=1 to allow it"
+
+    @staticmethod
+    def yarn_is_shared(major):
+        return major == 1 and not WINDOWS and os.geteuid() == 0 and not SYSTEM_TESTS
+
     def _yarn(self, label, wanted, cmd, env=None):
         """CI keeps each Yarn in its own folder: NS_TEST_YARN1 / NS_TEST_YARN_BERRY put that folder first on PATH."""
         folder = os.environ.get("NS_TEST_" + label.upper().replace("-", "_"))
@@ -280,6 +286,8 @@ class RealTools(unittest.TestCase):
                                  env=clean_env(self.home)).stdout if exe else ""
         if not re.match(r"\d+\.", version) or not wanted(int(version.split(".")[0])):
             self.need(label, "no-such-tool")
+        if self.yarn_is_shared(int(version.split(".")[0])):
+            self.skipTest(self.SHARED_YARN)
         write(os.path.join(self.work, "package.json"), '{"name": "ns-test", "private": true}')
         write(os.path.join(self.work, "yarn.lock"), "")
         self.check([exe] + cmd[1:], entry("Yarn"), env=dict(env or {}, PATH=path),
@@ -314,24 +322,64 @@ class RealTools(unittest.TestCase):
     # ---- values that were there before
     def test_uninstall_restores_earlier_values(self):
         """Two runs, then --uninstall: the setting from before the first run must be back."""
-        earlier = os.path.join(self.home, "company.pem")
+        earlier = os.path.join(self.home, "netskope", c.BUNDLE_NAME)      # their own file, under the script's file name
+        os.makedirs(os.path.dirname(earlier))
         shutil.copy(self.pki.root, earlier)
         env = clean_env(self.home, COMPOSER_HOME=os.path.join(self.home, "composer"), COMPOSER_ALLOW_SUPERUSER="1")
         with mock.patch.dict(os.environ, env, clear=True):
             for prefix in ("npm", "Yarn", "Composer", "Conda", "gcloud"):
                 tool = next(t for t in c.TOOLS if t["name"].startswith(prefix))
-                if not c.find_exe(tool["exes"][0]):
+                if not c.find_exe(tool["exes"][0]) or (prefix == "Yarn" and self.yarn_is_shared(c.yarn_major())):
                     continue
                 with self.subTest(prefix):
                     get, set_, unset = c.tool_setting(tool)
                     c.run([arg.replace("{value}", earlier) for arg in set_], cwd=self.home)
-                    self.addCleanup(c.run, unset, cwd=self.home)      # root's Yarn 1 ignores HOME
+                    # Cleanups run after the patch above has ended, so without env this would clear the real home's setting.
+                    self.addCleanup(c.run, unset, cwd=self.home, env=env)
                     self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(earlier))
                     self.configure(env, tool["name"])
                     self.configure(env, tool["name"])
                     self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(self.pki.bundle))
                     self.undo(env)
                     self.assertEqual(os.path.normpath(c.read_setting(tool, get)), os.path.normpath(earlier))
+
+    def test_uninstall_leaves_nothing_of_npm_in_yarn(self):
+        """Yarn 1 also reads npm's cafile, so with npm configured first it seems to have an earlier value."""
+        self.need("npm")
+        env = clean_env(self.home)
+        with mock.patch.dict(os.environ, env, clear=True):
+            if not c.find_exe("yarn") or c.yarn_major() != 1:
+                self.skipTest("Yarn 1 is not the default yarn")
+            if self.yarn_is_shared(1):
+                self.skipTest(self.SHARED_YARN)
+            self.configure(env, entry("npm"), entry("Yarn"))
+            self.undo(env)
+            tool = next(t for t in c.TOOLS if t["name"] == entry("Yarn"))
+            self.assertIsNone(c.read_setting(tool, c.tool_setting(tool)[0]))
+
+    def test_cached_answer_is_not_ok(self):
+        """Having fetched the package before, npm answers from its cache when it refuses the certificate."""
+        self.need("npm")
+
+        def packument(handler):
+            name = handler.path.strip("/").split("/")[0].split("?")[0]
+            version = dict(name=name, version="1.0.0", dist=dict(tarball=self.server.url + "/x.tgz", shasum="0" * 40))
+            return 200, "application/json", json.dumps(
+                {"name": name, "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": version}}).encode()
+        self.addCleanup(setattr, self.server, "respond", self.server.respond)
+        self.server.respond = packument
+        env = clean_env(self.home, npm_config_fetch_retries="0")
+        registry = ["--registry", self.server.url + "/"]           # pnpm 12 ignores npm's variable for it
+        labels = [("npm", ["npm", "view", "npm", "version"] + registry)]
+        if c.find_exe("pnpm"):
+            labels.append(("pnpm", ["pnpm", "view", "pnpm", "version"] + registry))
+        trusting = self.configure(env, entry("npm"))
+        for label, cmd in labels:
+            self.assertIn("1.0.0", self.run_tool(cmd, trusting))
+        self.undo(env)
+        for label, cmd in labels:
+            with self.subTest(label):
+                self.verify("fail", env, label, args=registry)
 
     # ---- Java trust store, on a copy so the installed JDK stays as it is
     def _java(self):

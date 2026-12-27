@@ -49,6 +49,8 @@ class DeployAsRoot(SystemTest):
             subprocess.run(["useradd", "-m", "-s", "/bin/bash", user], check=True)
             self.addCleanup(subprocess.run, ["userdel", "-r", user], stderr=subprocess.DEVNULL)
         account = pwd.getpwnam(user)
+        if not MACOS and shutil.which("keytool"):
+            self.check_user_java(account)
         names = ["Git", entry("Mercurial")] + ([entry("npm")] if c.find_exe("npm") else [])
         folder = self.deployment(*names)
         os.chmod(folder, 0o700)                      # MDM agents keep their files private to root
@@ -68,6 +70,33 @@ class DeployAsRoot(SystemTest):
         self.assertNotIn("cacerts", c.read_text(hgrc))
         self.assertFalse(os.path.exists(os.path.join(account.pw_dir, ".netskope-dev-tools.json")))
 
+    def check_user_java(self, account):
+        """A Java in the user's home folder, as SDKMAN installs it, is configured as that user."""
+        keytool, home = shutil.which("keytool"), os.path.join(account.pw_dir, "jdk")
+        store = os.path.join(home, "lib", "security", "cacerts")
+        for name, body in (("java", "echo '    java.home = %s' >&2" % home),
+                           ("keytool", 'id -un >> "%s/ran-as"\nexec "%s" "$@"' % (home, keytool))):
+            os.chmod(write(os.path.join(home, "bin", name), "#!/bin/sh\n%s\n" % body), 0o755)
+        os.makedirs(os.path.dirname(store))
+        subprocess.run([keytool, "-importcert", "-noprompt", "-alias", "other", "-file", self.pki.root, "-keystore", store,
+                        "-storepass", "changeit"], check=True, stderr=subprocess.DEVNULL)
+        write(os.path.join(account.pw_dir, ".bash_profile"), "# login shells stop here and do not read .bashrc\n")
+        with open(os.path.join(account.pw_dir, ".bashrc"), "a") as f:
+            f.write("export JAVA_HOME=%s\n" % home)
+
+        def aliases():
+            return subprocess.run([keytool, "-list", "-keystore", store, "-storepass", "changeit"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True).stdout.count("netskope-")
+        bundle = shutil.copy(self.pki.bundle, os.path.join(home, "bundle.pem"))
+        subprocess.run(["chown", "-R", account.pw_name, home], check=True)
+        rows = c.run_as_user(account.pw_name, lambda: c.java_import_for_user(bundle))
+        self.assertIn((c.USER_JAVA, "ok"), [row[:2] for row in rows], rows)
+        self.assertEqual(aliases(), 2)
+        rows = c.run_as_user(account.pw_name, lambda: (step.run() for step in m._undo_user_java()))
+        self.assertEqual([row[1] for row in rows], ["undone"] * 2, rows)
+        self.assertEqual(aliases(), 0)
+        self.assertEqual(set(read(os.path.join(home, "ran-as")).split()), {account.pw_name})
+
 
 @unittest.skipIf(WINDOWS or MACOS, "Linux only")
 class LinuxStore(SystemTest):
@@ -86,8 +115,31 @@ class LinuxStore(SystemTest):
             node = ["node", "-e", NODE_FETCH, self.server.url + "/node"]
             self.assertFalse(self.reaches_server(node))
             self.assertTrue(self.reaches_server(node, NODE_USE_SYSTEM_CA="1"), self.output)
+        self.assertEqual(self.traces(), 4 if self.debian_java() else 2)
+        # after a CA rotation, the hash links and Debian's copy for Java must follow
+        rotated = Pki(os.path.join(self.home, "rotated"), "New")
+        self.assertEqual(c.apply_tool(tool, rotated.bundle)[0], "ok")
+        self.assertFalse(self.reaches_server(fetch), self.output)
+        self.assertEqual(c.apply_tool(tool, self.pki.bundle)[0], "ok")
+        self.assertTrue(self.reaches_server(fetch), self.output)
         self.assertEqual([step.run()[1] for step in m._undo_linux_store()], ["undone"])
         self.assertFalse(self.reaches_server(fetch), self.output)
+        self.assertEqual(self.traces(), 0)
+        self.assertEqual(list(m._undo_linux_store()), [])
+
+    @staticmethod
+    def debian_java():
+        return os.path.exists("/etc/ca-certificates/update.d/jks-keystore") and shutil.which("keytool")
+
+    def traces(self):
+        """How many names in the OS store and in Debian's copy for Java still mention Netskope. Dangling links count."""
+        folder = "/etc/ssl/certs"
+        names = [f for f in os.listdir(folder) if f.startswith("netskope-")] if shutil.which("update-ca-certificates") else []
+        dangling = [f for f in os.listdir(folder) if not os.path.exists(os.path.join(folder, f))]
+        self.assertEqual(dangling, [])
+        java = subprocess.run(["keytool", "-list", "-storepass", "changeit", "-keystore", folder + "/java/cacerts"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout if self.debian_java() else ""
+        return len(names) + java.count("debian:netskope-")
 
     def remove(self):
         for folder in ("/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors"):
@@ -143,7 +195,7 @@ class WindowsMachine(SystemTest):
 
     def test_uninstall_restores_an_earlier_user_variable(self):
         import winreg
-        name, earlier = "GIT_SSL_CAINFO", (r"%USERPROFILE%\company.pem", winreg.REG_EXPAND_SZ)
+        name, earlier = "GIT_SSL_CAINFO", (r"%USERPROFILE%\netskope\netskope-cert-bundle.pem", winreg.REG_EXPAND_SZ)
         self.assertIsNone(c.windows_env(name, False))
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, name, 0, earlier[1], earlier[0])
@@ -174,18 +226,19 @@ class WindowsMachine(SystemTest):
         for var in expected:
             self.assertRegex(machine, r"(?i)\b%s\s+REG_\w+\s+.*netskope-cert-bundle\.pem" % re.escape(var))
         self.assertIn("cacerts", read(hgrc))
-        self.assertEqual(self.run_as_system(folder, "--uninstall"), "0", read(os.path.join(folder, "ns_tools.log")))
+        self.assertEqual(self.run_as_system(folder, "--uninstall", user=None), "0", read(os.path.join(folder, "ns_tools.log")))
         machine = subprocess.run(["reg", "query", key], stdout=subprocess.PIPE, text=True).stdout
         self.assertNotIn("netskope-cert-bundle.pem", machine)
         self.assertFalse(os.path.exists(hgrc))
 
-    def run_as_system(self, folder, *args):
+    def run_as_system(self, folder, *args, user=os.environ.get("USERNAME")):
         """Run the deploy script as SYSTEM, the way MDM agents do. Returns its exit code as text."""
+        args = (["--user", user] if user else []) + list(args)
         done = os.path.join(folder, "exit.txt")
         if os.path.exists(done):
             os.unlink(done)
-        job = write(os.path.join(folder, "job.cmd"), '@"%s" "%s" --user %s %s\n@>"%s" echo %%errorlevel%%\n' % (
-            sys.executable, os.path.join(folder, "ns_deploy_tools.py"), os.environ["USERNAME"], " ".join(args), done))
+        job = write(os.path.join(folder, "job.cmd"), '@"%s" "%s" %s\n@>"%s" echo %%errorlevel%%\n' % (
+            sys.executable, os.path.join(folder, "ns_deploy_tools.py"), " ".join(args), done))
         subprocess.run(["schtasks", "/create", "/tn", "nstest", "/tr", job, "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(subprocess.run, ["schtasks", "/delete", "/tn", "nstest", "/f"], stdout=subprocess.DEVNULL)

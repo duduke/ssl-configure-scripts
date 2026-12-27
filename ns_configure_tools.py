@@ -14,7 +14,7 @@ What it does
 
 Portable: config and log files live next to this script. Standard library only (Python 3.8+).
 """
-import argparse, getpass, json, os, re, shutil, ssl, subprocess, sys, tempfile, urllib.error, urllib.request
+import argparse, getpass, json, os, re, ssl, sys, tempfile, urllib.error, urllib.request
 
 import ns_tools_common as c
 
@@ -147,24 +147,28 @@ def fetch_tenant_certs(tenant, token):
     return pems
 
 
+def _der_fields(data):
+    """(tag, whole field, content) of each field in a piece of DER."""
+    at = 0
+    while at < len(data):
+        start, length, at = at, data[at + 1], at + 2
+        if length & 0x80:
+            size = length & 0x7f
+            length, at = int.from_bytes(data[at:at + size], "big"), at + size
+        yield data[start], data[start:at + length], data[at:at + length]
+        at += length
+
+
 def cert_names(pem):
-    """(subject, issuer) of a PEM certificate using openssl, or None when openssl is unavailable."""
-    if not shutil.which("openssl"):
-        return None
+    """(subject, issuer) of a PEM certificate, as DER, or None when it cannot be read. Windows usually has no openssl."""
     try:
-        r = subprocess.run(["openssl", "x509", "-noout", "-subject", "-issuer", "-nameopt", "RFC2253"],
-                           input=pem, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
+        certificate = next(_der_fields(ssl.PEM_cert_to_DER_cert(pem.strip())))[2]
+        fields = list(_der_fields(next(_der_fields(certificate))[2]))
+        if fields[0][0] == 0xa0:                   # the version, which the oldest certificates leave out
+            fields = fields[1:]
+        return fields[4][1], fields[2][1]          # serial, signature, issuer, validity, subject, ...
+    except (ValueError, IndexError, StopIteration):
         return None
-    if r.returncode != 0:
-        return None
-    subject = issuer = None
-    for line in r.stdout.splitlines():
-        if line.startswith("subject="):
-            subject = line[len("subject="):].strip()
-        elif line.startswith("issuer="):
-            issuer = line[len("issuer="):].strip()
-    return (subject, issuer) if subject and issuer else None
 
 
 def order_intermediate_first(pems):
@@ -173,7 +177,7 @@ def order_intermediate_first(pems):
         return pems, "%d certificates returned: kept in the order the API gave them" % len(pems)
     a, b = cert_names(pems[0]), cert_names(pems[1])
     if not a or not b:
-        return pems, "could not check the Intermediate -> Root order (openssl not found)"
+        return pems, "could not check the Intermediate -> Root order (a certificate could not be read)"
     if a[1] == b[0] and a[0] != a[1]:
         return pems, None
     if b[1] == a[0] and b[0] != b[1]:

@@ -22,11 +22,20 @@ class Step:
         self.name, self.detail, self.action = name, detail, action
 
     def run(self):
+        if not self.action:
+            return self.name, "kept", self.detail
         try:
             problem = self.action()
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             problem = str(e) or type(e).__name__
         return (self.name, "fail", "%s: %s" % (self.detail, problem)) if problem else (self.name, "undone", self.detail)
+
+
+def _unrecorded(name, what, value):
+    """A row for a setting that points at the installed bundle although this script has no record of making it."""
+    if c.same_value(value, os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)):
+        yield Step(name, "%s points at the bundle, but this script has no record of setting it; remove it by hand if you "
+                         "no longer want it" % what, None)
 
 
 def _checked(cmd, **options):
@@ -74,10 +83,12 @@ def _undo_windows_env():
         key, stored = "env:" + name, c.windows_env(name, machine)
         record = state.get(key)
         if not stored or not c.is_ours(stored[0], record):
+            for step in _unrecorded("Environment variables", name, stored[0]) if stored and not record else []:
+                yield step
             continue
-        previous = record.get("previous") if record else None
+        previous = record.get("previous")
 
-        def restore(name=name, key=key, previous=previous, kind=(record or {}).get("type")):
+        def restore(name=name, key=key, previous=previous, kind=record.get("type")):
             hive, path = c._windows_env_key(machine)
             with winreg.OpenKey(hive, path, 0, winreg.KEY_SET_VALUE) as k:
                 if previous is None:
@@ -104,8 +115,10 @@ def _undo_setting(tool):
     key, current = c.setting_key(tool, get), c.read_setting(tool, get)
     record = c.load_state().get(key)
     if not c.is_ours(current, record):
+        for step in _unrecorded(tool["name"], get[-1], current) if not record else []:
+            yield step
         return
-    previous = record.get("previous") if record else None
+    previous = record.get("previous")
 
     def restore():
         cmd = unset if previous is None else [arg.replace("{value}", previous) for arg in set_]
@@ -134,13 +147,24 @@ def _undo_curlrc():
 
 
 def _undo_hgrc():
-    path = c.hgrc_path()
+    # SYSTEM's record names every file it changed, so those can be undone while nobody is logged in
+    paths = {key[len("hgrc:"):] for key in c.load_state() if key.startswith("hgrc:")}
+    if c.has_user_profile():
+        paths.add(c.hgrc_path())
+    for path in sorted(paths):
+        for step in _undo_hgrc_file(path):
+            yield step
+
+
+def _undo_hgrc_file(path):
     text = c.read_text(path)
     key = "hgrc:" + path
     record = c.load_state().get(key)
     if not c.is_ours(c.hgrc_value(text), record):
+        for step in _unrecorded("Mercurial", "[web] cacerts", c.hgrc_value(text)) if not record else []:
+            yield step
         return
-    previous = record.get("previous") if record else None
+    previous = record.get("previous")
 
     def restore():
         out, in_web = [], False
@@ -175,14 +199,24 @@ def _section(lines, start):
 
 def _undo_java():
     call = c.java_keytool()
-    if not call:
-        return
+    return _undo_java_store(call, "Java (keystore)") if call else []
+
+
+def _undo_user_java():
+    """Running as the user: what root's _undo_java does not reach."""
+    for store, call in c.java_installations():
+        if os.access(store, os.W_OK):
+            for step in _undo_java_store(call, c.USER_JAVA, " from " + store):
+                yield step
+
+
+def _undo_java_store(call, name, where=""):
     for alias in ("netskope-intermediate", "netskope-root"):
         if c.java_stored(call, alias):
             def delete(alias=alias):
                 r = call("-delete", "-alias", alias)
                 return (r.stdout + r.stderr).strip()[-300:] if r.returncode else None
-            yield Step("Java (keystore)", "%s removed" % alias, delete)
+            yield Step(name, "%s removed%s" % (alias, where), delete)
 
 
 def _undo_linux_store():
@@ -190,11 +224,13 @@ def _undo_linux_store():
     files = [os.path.join(folder, name + ext) for name in ("netskope-intermediate", "netskope-root", "netskope-cert-bundle")
              ] if folder else []
     files = [f for f in files if os.path.exists(f)]
-    if files:
+    if files or c.linux_store_links():
         def remove():
+            if not c.is_root():
+                return "needs root; run --uninstall again with sudo"
             for f in files:
                 os.unlink(f)
-            return _checked(update)
+            return _checked(c.fresh(update))
         yield Step("Linux OS store", "Netskope certificates removed", remove)
 
 
@@ -233,6 +269,9 @@ def undo_steps(machine=True, personal=True):
             yield step
         for step in _undo_curlrc():
             yield step
+        if not machine and "keytool" in methods:
+            for step in _undo_user_java():
+                yield step
     if machine:
         undo = dict(keytool=_undo_java, linux_store=_undo_linux_store, winget=_undo_winget)
         for method in undo:
@@ -245,7 +284,7 @@ def uninstall(user=None, dry_run=False):
     """Undo everything, or only list it. With `user` (running as root), personal settings are undone as that user."""
     def rows(**scope):
         for step in list(undo_steps(**scope)):
-            yield (step.name, "would undo", step.detail) if dry_run else step.run()
+            yield (step.name, "would undo", step.detail) if dry_run and step.action else step.run()
     if not user:
         return list(rows())
     return c.run_as_user(user, lambda: rows(machine=False)) + list(rows(personal=False))
@@ -270,8 +309,20 @@ JAVA_FETCH = """public class Fetch { public static void main(String[] a) throws 
   ((java.net.HttpURLConnection) new java.net.URL(a[0]).openConnection()).getResponseCode(); } }
 """
 
+
+def _git_control(cmd, public_only, folder):
+    """Git's command and environment for trusting only the public certificates."""
+    if c.OS == "win":                  # the Windows backend also reads the OS store, where Netskope may be
+        cmd = cmd[:1] + ["-c", "http.sslBackend=openssl"] + cmd[1:]
+    return cmd, dict(GIT_SSL_CAINFO=public_only, GIT_SSL_CAPATH=folder)
+
+
 # label, entry : the TOOLS entry it belongs to (start of its name)
 # cmd          : "{url}" is replaced by `url`, "{host}" by its host:port and "{dir}" by a temporary folder
+# env          : extra environment variables, with the same replacements
+# more_urls    : tried in turn when Netskope does not inspect `url`
+# control      : makes the command trust only public certificates; if it still connects, the site is not inspected
+# user_file    : the setting is a file in the user's profile, which SYSTEM would look for in its own
 # reached      : output that proves an answer arrived although the command failed (no account, no such project, ...)
 CHECKS = [
     dict(label="OpenSSL", entry="OpenSSL", cmd=["openssl", "s_client", "-brief", "-verify_return_error", "-connect", "{host}"]),
@@ -280,10 +331,10 @@ CHECKS = [
          env=dict(GOFLAGS="-mod=mod", GOTOOLCHAIN="local"), reached=r"40[1-4]|410"),
     dict(label="Subversion", entry="OpenSSL", cmd=["svn", "info", "--non-interactive", "{url}"],
          url="https://svn.apache.org/repos/asf/subversion", reached=r"E170013.*Unexpected HTTP|E17000[01]|E160013|E175\d\d\d"),
-    dict(label="cURL", entry="cURL", cmd=["curl", "-sS", "-o", os.devnull, "{url}"]),
+    dict(label="cURL", entry="cURL", cmd=["curl", "-sS", "-o", os.devnull, "{url}"], user_file=True),
     dict(label="Git", entry="Git", cmd=["git", "ls-remote", "{url}", "HEAD"], url="https://github.com/git/git.git",
-         env=dict(GIT_TERMINAL_PROMPT="0"), reached=r"not found|returned error: \d+|could not read Username"),
-    dict(label="Python Requests", entry="Python Requests", cmd=["python3", "-c", PYTHON_FETCH, "{url}"], needs="requests"),
+         more_urls=["https://gitlab.com/gitlab-org/gitlab-test.git"], control=_git_control, env=dict(GIT_TERMINAL_PROMPT="0"), reached=r"not found|returned error: \d+|could not read Username"),
+    dict(label="Python Requests", entry="Python Requests", cmd=["python3", "-c", PYTHON_FETCH, "{url}"], python=True),
     dict(label="pip", entry="Python Requests", cmd=["pip", "download", "--no-deps", "--no-cache-dir", "--retries", "1",
                                                     "--disable-pip-version-check", "-d", "{dir}", "six"],
          reached=r"HTTP error 40\d|40\d Client Error|No matching distribution"),
@@ -298,8 +349,12 @@ CHECKS = [
     dict(label="gcloud", entry="gcloud", cmd=["gcloud", "projects", "describe", "netskope-verify"],
          env=dict(CLOUDSDK_AUTH_DISABLE_CREDENTIALS="1", CLOUDSDK_CORE_DISABLE_PROMPTS="1"),
          reached=r"PERMISSION_DENIED|UNAUTHENTICATED|NOT_FOUND|does not have permission|HttpError|HTTPError|not found|40[134]"),
-    dict(label="npm", entry="npm", cmd=["npm", "view", "npm", "version", "--fetch-retries=0", "--prefer-online"], reached=r"\bE4\d\d\b"),
-    dict(label="pnpm", entry="npm", cmd=["pnpm", "view", "pnpm", "version"], env=dict(npm_config_fetch_retries="0"),
+    # with a used cache, npm hides a refused certificate and answers from the cache, even with --prefer-online
+    dict(label="npm", entry="npm", cmd=["npm", "view", "npm", "version", "--fetch-retries=0"], env=dict(npm_config_cache="{dir}/cache"),
+         reached=r"\bE4\d\d\b"),
+    # older versions of pnpm pass this command on to npm
+    dict(label="pnpm", entry="npm", cmd=["pnpm", "view", "pnpm", "version"],
+         env=dict(npm_config_cache="{dir}/cache", npm_config_fetch_retries="0"),
          reached=r"\b40\d\b"),
     # "yarn info" hides the reason when a certificate is refused, so add a small package to the temporary folder
     dict(label="Yarn", entry="Yarn", cmd=["yarn", "add", "--ignore-scripts", "--non-interactive", "--no-lockfile",
@@ -313,6 +368,7 @@ CHECKS = [
          url="https://conda.anaconda.org/netskope-verify", env=dict(CONDA_REMOTE_MAX_RETRIES="0"),
          reached=r"HTTP (404|403|401)|PackagesNotFound|UnavailableInvalidChannel"),
     dict(label="Mercurial", entry="Mercurial", cmd=["hg", "identify", "{url}"], url="https://www.mercurial-scm.org/repo/hello",
+         user_file=True,
          reached=r"HTTP Error \d+|does not appear to be an hg repo"),
     dict(label="Cargo", entry="Cargo", cmd=["cargo", "search", "--limit", "1", "serde", "--index", "sparse+{url}"],
          url="https://index.crates.io/", env=dict(CARGO_NET_RETRY="0"), reached=r"config.json not found|HTTP 40\d|got 40\d|status code 40\d|response code: 40\d"),
@@ -365,25 +421,57 @@ def _usable(check, env):
     if check.get("yarn"):
         major = c.yarn_major()
         return major is not None and (major >= 2) == (check["yarn"] == 2)
-    if check.get("needs") == "requests":
-        return c.run([check["cmd"][0], "-c", "import requests"], env=env).returncode == 0
     if check.get("needs") == "java11":           # older versions cannot run a source file, and a JRE has no compiler
         r = c.run(["java", "--list-modules"], env=env)
         return r.returncode == 0 and "jdk.compiler" in r.stdout
     return True
 
 
-def run_check(check, env):
-    """Run one check. Returns (label, status, detail), or None when the tool is not installed."""
+def find_python(env):
+    """(name, has_requests) of the Python to check: the first that has Requests, else the first that runs at all.
+    Finding the file is not enough: Windows ships python.exe and python3.exe placeholders that only open the Store."""
+    working = None
+    for name in ("python", "python3", "py") if c.OS == "win" else ("python3", "python"):
+        try:
+            if c.run([name, "-c", "import requests"], env=env, timeout=60).returncode == 0:
+                return name, True
+            if not working and c.run([name, "-c", "print('runs')"], env=env, timeout=60).stdout.strip() == "runs":
+                working = name
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return working, False
+
+
+def run_check(check, env, bundle=None):
+    """Run one check. Returns (label, status, detail), or None when the tool is not installed.
+    With `bundle`, a tool that connects only counts as ok if the site it reached is not known to be left uninspected."""
     cmd = list(check["cmd"])
-    if cmd[0] == "python3" and not c.find_exe("python3"):
-        cmd[0] = "python"
-    if not c.find_exe(cmd[0]):
+    if check.get("python"):
+        cmd[0], has_requests = find_python(env)
+        if cmd[0] and not has_requests:
+            return check["label"], "skipped", "%s has no requests package%s" % (
+                cmd[0], " that SYSTEM can see (a user's own packages are hidden from it)" if c.is_windows_system() else "")
+    if not cmd[0] or not c.find_exe(cmd[0]):
         return None
-    check = dict(check, cmd=cmd)
-    url = check.get("url", GENERIC_URL)
+    extra = check.get("env", {})                 # npm accepts its variables in any case, so NPM_CONFIG_CACHE must give way
+    env = dict({k: v for k, v in env.items() if k.lower() not in [name.lower() for name in extra]}, **extra)
+    if check.get("user_file") and c.is_windows_system():
+        if not c.has_user_profile():
+            return check["label"], "skipped", "its setting is in a user's profile and nobody is logged in; pass --user NAME"
+        env.update(USERPROFILE=c.user_profile_dir(), CURL_HOME=c.user_profile_dir())
+    skipped = []
+    for url in [check.get("url", GENERIC_URL)] + check.get("more_urls", []):
+        row = _run_check(dict(check, cmd=cmd, url=url), env, bundle)
+        if not row or row[1] != "uninspected":
+            return row
+        skipped.append(urlsplit(url).hostname)
+    return check["label"], "unknown", "connected, but Netskope does not inspect %s here, so this proves nothing" % (
+        " or ".join(skipped))
+
+
+def _run_check(check, env, bundle):
+    cmd, url = list(check["cmd"]), check["url"]
     host = urlsplit(url)
-    env = dict(env, **check.get("env", {}))
     folder = tempfile.mkdtemp(prefix="ns-verify-")
     try:
         if not _usable(check, env):
@@ -393,8 +481,11 @@ def run_check(check, env):
         c.write_text(os.path.join(folder, "yarn.lock"), "")
         for old, new in (("{url}", url), ("{dir}", folder), ("{host}", "%s:%d" % (host.hostname, host.port or 443))):
             cmd = [arg.replace(old, new) for arg in cmd]
+            env = {name: value.replace(old, new) if name in check.get("env", {}) else value for name, value in env.items()}
         r = c.run(cmd, env=env, cwd=folder, timeout=90)
         status, detail = judge(r.returncode, r.stdout + "\n" + r.stderr, check.get("reached"))
+        if status == "ok" and bundle and not _site_inspected(check, cmd, env, folder, bundle):
+            status = "uninspected"
     except subprocess.TimeoutExpired:
         status, detail = "unknown", "no answer within 90 seconds"
     except OSError as e:
@@ -402,6 +493,26 @@ def run_check(check, env):
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     return check["label"], status, detail
+
+
+def _site_inspected(check, cmd, env, folder, bundle):
+    """False when the site that a check just reached is known not to be inspected."""
+    if not any("{url}" in arg or "{host}" in arg for arg in check["cmd"]):
+        return True                    # the tool chose the site itself, for example the registry it is set to use
+    if is_inspected(bundle, check["url"]) is False:
+        return False
+    if not check.get("control"):
+        return True
+    # Netskope can leave out one program and still inspect others, so this script's own connection does not settle it
+    public_only = os.path.join(folder, "public-only.pem")
+    netskope = [pem for _, pem in c.netskope_certs(bundle)]
+    c.write_text(public_only, "\n".join(p for p in c.split_pem(bundle) if not any(c.same_cert(p, n) for n in netskope)))
+    cmd, extra = check["control"](cmd, public_only, tempfile.mkdtemp(dir=folder))
+    try:
+        r = c.run(cmd, env=dict(env, **extra), cwd=folder, timeout=90)
+    except subprocess.TimeoutExpired:
+        return True
+    return judge(r.returncode, r.stdout + "\n" + r.stderr, check.get("reached"))[0] != "ok"
 
 
 def is_inspected(bundle, url=GENERIC_URL):
@@ -421,13 +532,14 @@ def is_inspected(bundle, url=GENERIC_URL):
         return None
 
 
-def verify(selected=None):
-    """Yield (label, status, detail) for the installed tools; `selected`: only those of these TOOLS entries."""
+def verify(selected=None, bundle=None):
+    """Yield (label, status, detail) for the installed tools; `selected`: only those of these TOOLS entries; `bundle`:
+    used to tell whether Netskope inspects the sites they connect to."""
     env = new_terminal_env()
     names = [t["name"] for t in c.tools_for_this_os() if selected is None or t["name"] in selected]
     for check in CHECKS:
         if any(name.startswith(check["entry"]) if check["entry"] != "Git" else name == "Git" for name in names):
-            row = run_check(check, env)
+            row = run_check(check, env, bundle)
             if row:
                 yield row
 
@@ -438,11 +550,11 @@ def report_uninstall(user=None, dry_run=False, quiet=False):
     rows = uninstall(user, dry_run)
     for name, status, detail in rows:
         c.log("[%s] %s - %s" % (status.upper(), name, detail), quiet=quiet)
-    failed = sum(1 for row in rows if row[1] == "fail")
-    if not rows:
+    undone, failed = (sum(1 for row in rows if row[1] == status) for status in ("undone", "fail"))
+    if all(row[1] == "kept" for row in rows):
         c.log("Nothing to undo.", quiet=quiet)
     elif not dry_run:
-        c.log("Uninstall finished: %d undone, %d failed." % (len(rows) - failed, failed), quiet=quiet)
+        c.log("Uninstall finished: %d undone, %d failed." % (undone, failed), quiet=quiet)
     bundle = os.path.join(c.default_bundle_dir(), c.BUNDLE_NAME)
     if os.path.exists(bundle):
         c.log("The bundle stays at %s, because other accounts may use it. Delete it if none do." % bundle, quiet=quiet)
@@ -453,14 +565,14 @@ def report_uninstall(user=None, dry_run=False, quiet=False):
 
 def report_verify(bundle, selected=None, user=None, quiet=False):
     """Run --verify, log it and return an exit code: 0 all trusted, 1 a tool refuses the certificate, 3 some unclear."""
-    inspected = is_inspected(bundle) if bundle and c.count_certs(bundle) >= 2 else None
+    bundle = bundle if bundle and c.count_certs(bundle) >= 2 else None
+    inspected = is_inspected(bundle) if bundle else None
     if inspected is False:
-        c.log("WARNING: %s is not inspected from this machine, so the results below only show that the tools can connect, "
-              "not that they trust Netskope." % GENERIC_URL, quiet=quiet)
+        c.log("WARNING: %s is not inspected from this machine, so tools that connect prove little." % GENERIC_URL, quiet=quiet)
     elif inspected is None:
         c.log("WARNING: could not tell whether this connection is inspected.", quiet=quiet)
     rows = []
-    source = c.run_as_user(user, lambda: verify(selected)) if user else verify(selected)
+    source = c.run_as_user(user, lambda: verify(selected, bundle)) if user else verify(selected, bundle)
     for row in source:
         rows.append(row)
         c.log("[%s] %s - %s" % (row[1].upper(), row[0], row[2]), quiet=quiet)
