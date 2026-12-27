@@ -226,6 +226,8 @@ def _undo_linux_store():
     files = [f for f in files if os.path.exists(f)]
     if files or c.linux_store_links():
         def remove():
+            if not c.is_root():
+                return "needs root; run --uninstall again with sudo"
             for f in files:
                 os.unlink(f)
             return _checked(c.fresh(update))

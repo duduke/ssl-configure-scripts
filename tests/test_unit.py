@@ -317,6 +317,8 @@ class JavaRotation(Base):
 
 
 class Uninstall(Base):
+    undo_linux_store = staticmethod(m._undo_linux_store)        # setUp replaces the original
+
     BUNDLE = "/opt/netskope/" + c.BUNDLE_NAME
 
     def setUp(self):
@@ -395,6 +397,15 @@ class Uninstall(Base):
         self.assertEqual(read(c.hgrc_path()), text)
         self.assertEqual(self.quiet(m.report_uninstall), 0)
         self.assertIn("Nothing to undo", self.output)
+
+    def test_os_store_needs_root(self):
+        cert = write(os.path.join(self.home, "netskope-root.crt"), "x")
+        with mock.patch.object(c, "linux_store", return_value=(self.home, ".crt", ["update-ca-certificates"])), \
+                mock.patch.object(c, "is_root", return_value=False):
+            (row,) = [step.run() for step in self.undo_linux_store()]
+        self.assertEqual(row[1], "fail")
+        self.assertIn("needs root", row[2])
+        self.assertTrue(os.path.exists(cert))
 
     def test_system_undoes_user_files_while_nobody_is_logged_in(self):
         os.environ["NS_BUNDLE_DIR"] = os.path.join(self.home, "store")
