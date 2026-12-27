@@ -80,7 +80,7 @@ A set of Python scripts detects the tools listed below on a machine and configur
 - `ns_configure_tools.py` - interactive. Gets the certificate bundle, detects the tools on the machine, configures the ones you select and saves your selection to `ns_tools_config.json`. The bundle is built from the Root and Intermediate certificates you downloaded, or downloaded with an API v2 token (see the README for details and the required token permission).
 - `ns_deploy_tools.py` - unattended, for MDM. No prompts, no scanning and no downloads: it replays the saved selection with a ready bundle.
 
-**NOTE:** The scripts are tested on Linux. The Windows and macOS code paths follow the documented behaviour but are still being tested, so try them on a test machine first.
+**NOTE:** The scripts are tested automatically on Linux, macOS and Windows. The README lists the tools that the tests do not cover, so try the scripts on a test machine before a wide deployment.
 
 ## Certificate Bundle
 
@@ -154,7 +154,7 @@ Libraries that many tools share, and the package and update tools of the operati
 | [cURL](#curl) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
 | [Linux](#linux) | N/A | N/A | ✅ |  | ✅ |  |  |
 | [Ubuntu LivePatch](#ubuntu-livepatch) | N/A | N/A | ✅ |  | ✅ |  |  |
-| [Yum Package Manager](#yum-package-manager) | ✅ | ✅ | ✅ |  | ✅ |  | [**cURL/libcURL**](#curl) |
+| [Yum Package Manager](#yum-package-manager) | N/A | N/A | ✅ |  |  |  | [**Linux**](#linux) |
 | [Zypper](#zypper) | N/A | N/A | ✅ |  |  |  | [**Linux**](#linux) |
 | [WinGet](#winget) | N/A | ✅ | N/A |  |  | ✅ |  |
 
@@ -162,7 +162,7 @@ Libraries that many tools share, and the package and update tools of the operati
 
 [OpenSSL](https://www.openssl.org/) is a software library for applications that provide secure communications over computer networks against eavesdropping, and identify the party at the other end. It is widely used by Internet servers, including the majority of HTTPS websites.
 
-The OpenSSL backend is used by other tools and libraries (such as: [**Ruby**](#ruby), [**golang**](#golang)). configuring OpenSSL should cover other tools as well.
+The OpenSSL backend is used by other tools and libraries (such as [**Ruby**](#ruby)), and some tools that do not use OpenSSL read the same `SSL_CERT_FILE` variable (such as [**golang**](#golang), depending on its version). Configuring OpenSSL should cover those tools as well.
 
 - **Windows** (covered by the [configure script](#configure-scripts)):
 
@@ -188,14 +188,14 @@ Reference: [https://www.openssl.org/docs/man1.1.1/man3/SSL\_CTX\_set\_default\_v
 
 [curl](https://curl.se/) is a computer software project providing a library and command-line tool for transferring data using various network protocols. The name stands for "Client for URL".
 
-cURL is invoked by multiple tools (such as: [**yum**](#yum-package-manager), [**pip**](#python-pip)) and is commonly used by scripts to perform requests and download files.
+cURL is commonly used by scripts to perform requests and download files. The settings below apply to the `curl` command only. Programs built on the libcurl library, such as [**yum**](#yum-package-manager), do not read `SSL_CERT_FILE` and need their own setting.
 
 - **Windows**:    
 Note: Due to changes in cURL for Windows, the following is now recommended:
 
 ```none
-echo --ca-native > %HOMEPATH%\.curlrc
-echo --ssl-revoke-best-effort >> %HOMEPATH%\.curlrc
+echo --ca-native>> "%USERPROFILE%\.curlrc"
+echo --ssl-revoke-best-effort>> "%USERPROFILE%\.curlrc"
 ```
 
 - **Mac**:
@@ -214,31 +214,31 @@ Reference: <https://curl.se/docs/sslcerts.html>
 
 ### Linux
 
-In some cases, such as running a VM inside a host with a Netskope Client, it is required to install the Netskope Certificate Bundle to the OS store.
+In some cases, such as running a VM inside a host with a Netskope Client, it is required to install the Netskope Root and Intermediate certificates to the OS store. The public CAs are already there, so the full bundle is not needed.
 
 - **Ubuntu/Debian**:
 
 ```none
-Copy the netskope-cert-bundle.pem file to /usr/local/share/ca-certificates/
-Run:
-sudo chmod 644 /usr/local/share/ca-certificates/netskope-cert-bundle.pem
+sudo cp /opt/netskope/nsroot.pem /usr/local/share/ca-certificates/nsroot.crt
+sudo cp /opt/netskope/nsintermediate.pem /usr/local/share/ca-certificates/nsintermediate.crt
+sudo chmod 644 /usr/local/share/ca-certificates/nsroot.crt /usr/local/share/ca-certificates/nsintermediate.crt
 sudo update-ca-certificates
 ```
+
+  **NOTE:** `update-ca-certificates` ignores files without the `.crt` extension, and expects one certificate per file.
 
 - **OpenSUSE**:
 
 ```none
-Copy the netskope-cert-bundle.pem file to /usr/local/share/ca-certificates/
-Run:
+sudo cp /opt/netskope/nsroot.pem /opt/netskope/nsintermediate.pem /etc/pki/trust/anchors/
 sudo update-ca-certificates
 ```
 
 - **RedHat**:
 
 ```none
-Copy the netskope-cert-bundle.pem file to /etc/pki/ca-trust/source/anchors/
-Run:
-update-ca-trust
+sudo cp /opt/netskope/nsroot.pem /opt/netskope/nsintermediate.pem /etc/pki/ca-trust/source/anchors/
+sudo update-ca-trust
 ```
 
 ### Ubuntu LivePatch
@@ -268,7 +268,7 @@ Reference: [https://ubuntu.com/security/livepatch/docs/livepatch\_on\_prem/how-t
 [The Yellowdog Updater Modified](https://www.redhat.com/sysadmin/how-manage-packages) (YUM) is a free and open-source command-line package-management utility for computers running the Linux operating system using the RPM Package Manager.    
 Though YUM has a command-line interface, several other tools provide graphical user interfaces to YUM functionality. YUM allows for automatic updates and package and dependency management on RPM-based distributions. Like the Advanced Package Tool (APT) from Debian, YUM works with software repositories (collections of packages), which can be accessed locally or over a network connection.
 
-YUM relies on python-pycurl module, a wrapper around the [**cURL/libcURL library**](#curl), same instructions apply.
+YUM (and its successor DNF) uses the libcurl library, which does not read `SSL_CERT_FILE`. By default it trusts the [OS certificate store](#linux), so install the Netskope certificates there. Alternatively, set `sslcacert=/opt/netskope/netskope-cert-bundle.pem` in the `[main]` section of `/etc/yum.conf` or `/etc/dnf/dnf.conf`.
 
 Reference: <https://access.redhat.com/articles/2039753>
 
@@ -308,10 +308,10 @@ Git and the other version control clients.
 | Name | MacOS | Windows | Linux | MacOS Verified? | Linux Verified? | Windows Verified? | Dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [GitHub - “git”](#git) | ✅ | ✅ | ✅ | ✅ |  |  |  |
-| [GitLab cli](#gitlab-cli-glab) | ✅ | ✅ | ✅ | ✅ |  |  | [**OpenSSL**](#openssl) |
+| [GitLab cli](#gitlab-cli-glab) | ✅ | ✅ | ✅ | ✅ |  |  | [**golang**](#golang) |
 | [Subversion - svn](#subversion-svn) | ✅ | ✅ | ✅ | ✅ |  |  | [**OpenSSL**](#openssl) |
 | [Mercurial - hg](#mercurial-hg) | ✅ | ✅ | ✅ | ✅ |  |  | Its own `web.cacerts` setting |
-| [Sourcetree](#sourcetree) | ✅ | ✅ | ✅ |  |  |  | [**Git**](#git), [**Mercurial**](#mercurial-hg) |
+| [Sourcetree](#sourcetree) | ✅ | ✅ | N/A |  |  |  | [**Git**](#git), [**Mercurial**](#mercurial-hg) |
 
 ### Git
 
@@ -355,7 +355,7 @@ Reference: <https://github.com/git/git/blob/master/Documentation/config/http.txt
 
 [GitLab](https://about.gitlab.com/) Inc. is an open-core company that operates GitLab, a DevOps software package that can develop, secure, and operate software. The open-source software project was created by Ukrainian developer Dmytro Zaporozhets and Dutch developer Sytse Sijbrandij.    
 [GLab](https://docs.gitlab.com/ee/editor_extensions/gitlab_cli/) is an open source GitLab CLI tool. It brings GitLab to your terminal: next to where you are already working with Git and your code, without switching between windows and browser tabs.    
-GLab relies on [**OpenSSL**](#openssl), same instructions apply.
+GLab is written in Go, so the [**Golang**](#golang) instructions apply.
 
 Reference: [https://docs.gitlab.com/omnibus/settings/ssl/ssl\_troubleshooting.html](https://docs.gitlab.com/omnibus/settings/ssl/ssl_troubleshooting.html) 
 
@@ -437,7 +437,7 @@ Language runtimes and the tools that download dependencies for them.
 | Name | MacOS | Windows | Linux | MacOS Verified? | Linux Verified? | Windows Verified? | Dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Python (REQUESTS)](#python-requests) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |  |
-| [Python pip](#python-pip) | ✅ | ✅ | ✅ | ✅ | ✅ |  | [**REQUESTS**](#python-requests), [**cURL/libcURL**](#curl) |
+| [Python pip](#python-pip) | ✅ | ✅ | ✅ | ✅ | ✅ |  | [**REQUESTS**](#python-requests) |
 | [Conda](#conda) | ✅ | ✅ | ✅ |  |  |  |  |
 | [NodeJS](#nodejs) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |
 | [NPM](#npm) | ✅ | ✅ | ✅ | ✅ | ✅ |  |  |
@@ -445,11 +445,11 @@ Language runtimes and the tools that download dependencies for them.
 | [PNPM](#pnpm) | ✅ | ✅ | ✅ |  |  | ✅ | [**NodeJS**](#nodejs), [**NPM**](#npm) |
 | [Volta](#volta) | ✅ | ✅ | ✅ |  |  | ✅ | [**NodeJS**](#nodejs) (`NODE_EXTRA_CA_CERTS`) |
 | [Ruby](#ruby) | ✅ | ✅ | ✅ |  |  |  | [**OpenSSL**](#openssl) |
-| [golang](#golang) | ✅ | ✅ | ✅ |  |  |  | [**OpenSSL**](#openssl) |
+| [golang](#golang) | ✅ | ✅ | ✅ |  |  |  | [**OpenSSL**](#openssl) variable, or the OS certificate store (see the section) |
 | [Cargo](#cargo) | ✅ | ✅ | ✅ |  |  |  | [**cURL/libcURL**](#curl), [**libgit**](#git) |
 | [SwiftPM](#swiftpm) | ✅ | N/A | N/A |  |  |  |  |
 | [Composer](#composer) | ✅ | ✅ | ✅ |  |  |  |  |
-| [NuGet](#nuget) | N/A | ✅ | ✅ |  |  | ✅ | [**OpenSSL**](#openssl) (Linux: see the section) |
+| [NuGet](#nuget) | ✅ | ✅ | ✅ |  |  | ✅ | [**OpenSSL**](#openssl) (Linux: see the section) |
 | [JAVA Jar](#java-jar) | ✅ | ✅ | ✅ |  |  |  |  |
 | [mvn](#maven-mvn) | ✅ | ✅ | ✅ |  |  |  |  |
 | [Gradle](#gradle) | ✅ | ✅ | ✅ |  |  |  | [**JAVA Jar**](#java-jar), [**Android Studio**](#android-studio) |
@@ -486,7 +486,7 @@ Reference: <https://requests.readthedocs.io/en/latest/user/advanced/>
 
 [pip](https://pypi.org/project/pip/) is the package installer for Python. You can use pip to install packages from the Python Package Index and other indexes.
 
-pip honors the same environment variables as either [**cURL**](#curl) or [**REQUESTS**](#python-requests). Same instructions apply.
+pip honors the same environment variable as [**REQUESTS**](#python-requests). Same instructions apply.
 
 Reference: <https://pip.pypa.io/en/stable/topics/https-certificates/#using-a-specific-certificate-store>
 
@@ -560,9 +560,9 @@ setx NODE_USE_SYSTEM_CA 1
 export NODE_USE_SYSTEM_CA=1
 ```
 
-`NODE_USE_SYSTEM_CA=1` (or the command-line option `--use-system-ca`) makes Node.js trust the operating system certificate store in addition to its bundled CAs and `NODE_EXTRA_CA_CERTS`. According to the Node.js documentation, `--use-system-ca` was added in Node.js 23.8.0 (it works on Linux from 23.9.0), and Node.js's enterprise network guide lists `NODE_USE_SYSTEM_CA` as available from 22.15.0, 23.9.0 and 24.0.0. Older versions silently ignore it. On Windows and MacOS it reads the native certificate stores, and on Linux it uses the standard OpenSSL certificate locations (`SSL_CERT_FILE` / `SSL_CERT_DIR` if set), so the Netskope certificate must be present in the OS store. Tools that run on Node.js and inherit the environment (such as npm, Yarn, Amplify CLI and Heroku CLI) may benefit from it. Tools that bundle their own Node.js, or that set their own CA list in code, may not honour it. `NODE_EXTRA_CA_CERTS` pointing to the certificate bundle remains the method that works on all Node.js versions.
+`NODE_USE_SYSTEM_CA=1` (or the command-line option `--use-system-ca`) makes Node.js trust the operating system certificate store in addition to its bundled CAs and `NODE_EXTRA_CA_CERTS`. According to the Node.js documentation, the `NODE_USE_SYSTEM_CA` variable was added in Node.js 22.19.0 and 24.6.0, and older versions silently ignore it. The `--use-system-ca` option is older: it was added in 22.15.0 and 23.8.0 (on Linux from 23.9.0). On Windows and MacOS it reads the native certificate stores, and on Linux it uses the standard OpenSSL certificate locations (`SSL_CERT_FILE` / `SSL_CERT_DIR` if set), so the Netskope certificate must be present in the OS store. Tools that run on Node.js and inherit the environment (such as npm, Yarn, Amplify CLI and Heroku CLI) may benefit from it. Tools that bundle their own Node.js, or that set their own CA list in code, may not honour it. `NODE_EXTRA_CA_CERTS` pointing to the certificate bundle remains the method that works on all Node.js versions.
 
-**Configure script:** it sets `NODE_USE_SYSTEM_CA=1` automatically, but deliberately only on Node.js 22.19+ and 24.6+, which is stricter than the versions above. On the versions in between (for example 22.15 to 22.18) it relies on `NODE_EXTRA_CA_CERTS` alone.
+**Configure script:** it sets `NODE_USE_SYSTEM_CA=1` automatically, only on Node.js 22.19+ and 24.6+, the versions that support it. On other versions it relies on `NODE_EXTRA_CA_CERTS` alone.
 
 Reference: [https://nodejs.org/api/cli.html#node\_extra\_ca\_certsfile](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)  , [https://nodejs.cn/api/cli/use\_system\_ca.html](https://nodejs.cn/api/cli/use_system_ca.html) , <https://nodejs.cn/en/learn/http/enterprise-network-configuration> (mirrors of the <http://nodejs.org>  documentation)
 
@@ -596,24 +596,24 @@ Yarn is a package manager that doubles down as project manager. Whether you work
 
 The setting depends on the Yarn version.
 
-**Yarn 2 and later (Berry)** - uses `httpsCaFilePath`, stored in `.yarnrc.yml`. It also needs `NODE_EXTRA_CA_CERTS` to be set (see [NodeJS](#nodejs)).
+**Yarn 2 and later (Berry)** - uses `httpsCaFilePath`, stored in `.yarnrc.yml`. The `--home` option saves it for all of your projects; without it, the setting applies only to the current project. It also needs `NODE_EXTRA_CA_CERTS` to be set (see [NodeJS](#nodejs)).
 
 **Windows**:
 
 ```none
-yarn config set httpsCaFilePath "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem"
+yarn config set --home httpsCaFilePath "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem"
 ```
 
 **Mac**:
 
 ```bash
-yarn config set httpsCaFilePath /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
+yarn config set --home httpsCaFilePath /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
 ```
 
 **Linux**:
 
 ```bash
-bash -c "yarn config set httpsCaFilePath /opt/netskope/netskope-cert-bundle.pem"
+bash -c "yarn config set --home httpsCaFilePath /opt/netskope/netskope-cert-bundle.pem"
 ```
 
 **Yarn Classic (1.x)** - uses `cafile`.
@@ -664,7 +664,8 @@ Reference: [https://bundler.io/guides/rubygems\_tls\_ssl\_troubleshooting\_guide
 
 [Go](https://go.dev/) is a statically typed, compiled high-level programming language designed at Google by Robert Griesemer, Rob Pike, and Ken Thompson. It is syntactically similar to C, but also has memory safety, garbage collection, structural typing, and CSP-style concurrency.
 
-GO Relies on [**OpenSSL**](#openssl), same instructions apply.
+- **Linux**: Go does not use OpenSSL, but it reads the same `SSL_CERT_FILE` variable. The [**OpenSSL**](#openssl) instructions apply.
+- **Windows / Mac**: programs built with Go 1.26 or earlier read only the operating system certificate store and ignore `SSL_CERT_FILE`. Install the Netskope Root and Intermediate certificates there (the Netskope client does this on managed machines). Programs built with Go 1.27 or later also read `SSL_CERT_FILE`, and then use that file instead of the operating system store, so it must point to the full bundle.
 
 Reference: <https://pkg.go.dev/crypto/x509#NewCertPool>
 
@@ -672,7 +673,13 @@ Reference: <https://pkg.go.dev/crypto/x509#NewCertPool>
 
 Cargo is the [Rust](https://www.rust-lang.org/) [*package manager*](https://doc.rust-lang.org/cargo/appendix/glossary.html#package-manager). Cargo downloads your Rust [package](https://doc.rust-lang.org/cargo/appendix/glossary.html#package)’s dependencies, compiles your packages, makes distributable packages, and uploads them to [crates.io](https://crates.io/), the Rust community’s [*package registry*](https://doc.rust-lang.org/cargo/appendix/glossary.html#package-registry).
 
-**Cargo** relies on [**libcurl**](#curl) and [**libgit**](#git), both need to be set.
+**Cargo** relies on [**libcurl**](#curl) and [**libgit**](#git), both need to be set. Cargo reads the `SSL_CERT_FILE` variable from the [**OpenSSL**](#openssl) section.
+
+- **Windows**: also turn off Cargo's certificate revocation check. It fails on inspection certificates that carry no revocation address, even when they are trusted:
+
+```none
+setx CARGO_HTTP_CHECK_REVOKE false
+```
 
 Reference: <https://github.com/rust-lang/cargo>
 
@@ -736,7 +743,11 @@ Netskope certificate needs to be installed in either LocalMachine\Root or Curren
 
 - **Linux**:
 
-  Caveat (not confirmed): the OpenSSL instructions may not apply. NuGet does not currently support `SSL_CERT_FILE` or `SSL_CERT_DIR` (there is an open request for it). Installing the certificate into the operating system trust store (see [Linux](#linux)) is the practical fix.
+  According to Microsoft's documentation, .NET on Linux finds trusted root certificates through OpenSSL, including the `SSL_CERT_FILE` and `SSL_CERT_DIR` variables. Either install the certificates into the operating system trust store (see [Linux](#linux)) or follow the [**OpenSSL**](#openssl) instructions.
+
+- **Mac**:
+
+  .NET uses the trust settings of the macOS keychain. Install the Netskope Root and Intermediate certificates there (the Netskope client does this on managed machines).
 
 Reference: <https://learn.microsoft.com/en-us/dotnet/standard/security/cross-platform-cryptography>
 
@@ -767,7 +778,7 @@ $JAVA_HOME/bin/keytool -import -alias netskope-intermediate -keystore $JAVA_HOME
 
 **NOTE:** `keytool` imports one certificate per command, so it cannot import the full bundle. Import the Netskope Root (`nsroot.pem`) and Intermediate (`nsintermediate.pem`) certificates as two separate files, each with its own alias. These are the files downloaded in the Certificate Bundle section.
 
-Reference: [https://docs.oracle.com/javase/tutorial/security/toolfilex/rstep1.html](https://docs.oracle.com/javase%2Ftutorial%2F/security/toolfilex/rstep1.html)
+Reference: [https://docs.oracle.com/javase/tutorial/security/toolfilex/rstep1.html](https://docs.oracle.com/javase/tutorial/security/toolfilex/rstep1.html)
 
 Additionally, if [The SunMSCAPI Provider](https://docs.oracle.com/javase/10/security/oracle-providers.htm#JSSEC-GUID-4F1737D6-1569-4340-B140-678C70E63CD5) is included with your JRE distribution, JAVA can be configured to trust the Operating System certificate store, this can be accomplished by either passing **-Djavax.net.ssl.trustStoreType=** to the JAVA command line argument, where the following values are supported:
 
@@ -783,30 +794,20 @@ Additionally, if [The SunMSCAPI Provider](https://docs.oracle.com/javase/10/secu
 -Djavax.net.ssl.trustStoreType=KeychainStore
 ```
 
-- **Linux:**
+- **Linux:** there is no such value. `jks` is only a file format and still uses the JDK's own `cacerts` file, so import the certificates with `keytool` as above. On Debian and Ubuntu, a JDK installed with `apt` already links its `cacerts` to the OS store, so the [Linux](#linux) instructions cover it.
 
-```none
--Djavax.net.ssl.trustStoreType=jks
-```
-
-This can be further used as an environment variable:
+This can be further used as an environment variable. `java` reads `JAVA_TOOL_OPTIONS`; it ignores `JAVA_OPTS`, which only some applications' start scripts use:
 
 - **Windows:**
 
 ```none
-setx JAVA_OPTS "-Djavax.net.ssl.trustStoreType=WINDOWS-ROOT"
+setx JAVA_TOOL_OPTIONS "-Djavax.net.ssl.trustStoreType=WINDOWS-ROOT"
 ```
 
 - **Mac:**
 
 ```none
-export JAVA_OPTS=-Djavax.net.ssl.trustStoreType=KeychainStore
-```
-
-- **Linux:**
-
-```none
-export JAVA_OPTS=-Djavax.net.ssl.trustStoreType=jks
+export JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStoreType=KeychainStore
 ```
 
 Reference: <https://docs.oracle.com/javase/10/security/oracle-providers.htm#JSSEC-GUID-4F1737D6-1569-4340-B140-678C70E63CD5> , <https://chancharles.medium.com/java-consultant-tip-ssl-certificates-and-man-in-the-middle-ssl-proxy-3867b81ee5f0>
@@ -818,10 +819,10 @@ Apache Maven uses the Java trust store, so either import the certificate into th
 
 - **Windows**    
 Option 1:    
-Locate the **.mavenrc** file, and add to it with the following setting:
+Create or edit the file **%USERPROFILE%\mavenrc_pre.cmd** (Maven 3) or **%USERPROFILE%\mavenrc.cmd** (Maven 4), and add the following setting. Windows does not read `.mavenrc`:
 
 ```none
-MAVEN_OPTS="-Djavax.net.ssl.trustStoreType=WINDOWS-ROOT"
+set "MAVEN_OPTS=-Djavax.net.ssl.trustStoreType=WINDOWS-ROOT"
 ```
 
 Option 2:    
@@ -886,8 +887,8 @@ Cloud provider CLIs, SDKs, drivers and container tooling.
 | [Salesforce SFDX CLI](#salesforce-sfdx-cli) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs) |
 | [Amplify CLI](#amplify-cli) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs) |
 | [Shopify CLI](#shopify-cli) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs), [**NPM**](#npm) |
-| [Snowflake ODBC](#snowflake-odbc-driver) | N/A | ✅ | N/A |  |  |  |  |
-| [OpenAI API](#openai-api) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs), [**Requests**](#python-requests) |
+| [Snowflake ODBC](#snowflake-odbc-driver) | ✅ | ✅ | ✅ |  |  |  |  |
+| [OpenAI API](#openai-api) | ✅ | ✅ | ✅ |  |  |  | [**NodeJS**](#nodejs), [**OpenSSL**](#openssl) variable (Python) |
 | [Kubernetes](#kubernetes) | ❌ | ❌ | ❌ |  |  |  |  |
 | [Docker](#docker) | ✅ | ✅ | ✅ |  |  |  |  |
 
@@ -919,7 +920,7 @@ Reference: <https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envva
 
 [Boto3](https://boto3.amazonaws.com/v1/documentation/api/latest/index.html) is the Amazon Web Services (AWS) Software Development Kit (SDK) for Python, which allows Python developers to write software that makes use of services like Amazon S3 and Amazon EC2. You can find the latest, most up to date, documentation at our doc site, including a list of services that are supported.
 
-Boto v3 relies on [**awscli**](#aws-cli). same instructions apply.
+Boto v3 reads the same `AWS_CA_BUNDLE` variable as [**awscli**](#aws-cli). Same instructions apply.
 
 Reference: <https://boto3.amazonaws.com/v1/documentation/api/latest/guide/configuration.html>
 
@@ -1053,17 +1054,21 @@ Snowflake provides a driver for connecting to Snowflake using ODBC-based client 
 - **Windows**:
 
 ```none
-copy C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem "C:\Program Files\Snowflake ODBC Driver\etc"
+reg add "HKLM\SOFTWARE\Snowflake\Driver" /v CABundleFile /t REG_SZ /d "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem" /f
 ```
 
-**NOTE:** The configuration depends on the driver version. Linux, driver 3.x: set `CABundleFile` to the path of `netskope-cert-bundle.pem` in `simba.snowflake.ini`. The newer 4.x driver uses a different configuration file (`sf.odbc.ini`), so check the Snowflake documentation for your driver version.
+  This is for driver 3.x, in a command prompt opened as administrator. Copying the bundle into the driver's `etc` folder is not enough by itself: `CABundleFile` sets which file the driver uses.
+
+**NOTE:** The configuration depends on the driver version. Linux and MacOS, driver 3.x: set `CABundleFile` to the path of `netskope-cert-bundle.pem` in `simba.snowflake.ini`. The newer 4.x driver uses a different configuration file (`sf.odbc.ini`), so check the Snowflake documentation for your driver version.
+
+Reference: <https://docs.snowflake.com/en/developer-guide/odbc/odbc-parameters>
 
 ### OpenAI API
 
 [OpenAI API](https://openai.com/blog/openai-api) Toolkit is used to integrate to OpenAI offerings (ChatGPT etc).    
 OpenAI provides their API via python and nodejs libraries.    
 OpenAI API NodeJS is covered by the above [**NodeJS**](#nodejs) instructions.    
-OpenAI API Python is covered by the above [**Python Requests**](#python-requests) instructions.
+OpenAI API Python does not use the Requests library and ignores `REQUESTS_CA_BUNDLE`. It reads the `SSL_CERT_FILE` variable, so the [**OpenSSL**](#openssl) instructions apply.
 
 Reference: <https://platform.openai.com/docs/api-reference/introduction>
 
@@ -1191,8 +1196,8 @@ Per JetBrains' documentation, IntelliJ-based IDEs trust the operating system cer
 ```none
 Open CMD as Administrator
 cd "C:\Program Files\Android\Android Studio\jbr\bin"
-keytool -import -trustcacerts -file C:\ProgramData\Netskope\STAgent\downloads\root.pem -alias custom-Root-CA -keystore ..\lib\security\cacerts
-keytool -import -trustcacerts -file C:\ProgramData\Netskope\STAgent\downloads\intermediate.pem -alias custom-Intermediate-CA -keystore ..\lib\security\cacerts
+keytool -import -trustcacerts -file C:\ProgramData\Netskope\STAgent\download\nsroot.pem -alias custom-Root-CA -keystore ..\lib\security\cacerts
+keytool -import -trustcacerts -file C:\ProgramData\Netskope\STAgent\download\nsintermediate.pem -alias custom-Intermediate-CA -keystore ..\lib\security\cacerts
 ```
 
 - **Mac**:
