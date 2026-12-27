@@ -80,6 +80,7 @@ class DeployAsRoot(SystemTest):
         os.makedirs(os.path.dirname(store))
         subprocess.run([keytool, "-importcert", "-noprompt", "-alias", "other", "-file", self.pki.root, "-keystore", store,
                         "-storepass", "changeit"], check=True, stderr=subprocess.DEVNULL)
+        write(os.path.join(account.pw_dir, ".bash_profile"), "# login shells stop here and do not read .bashrc\n")
         with open(os.path.join(account.pw_dir, ".bashrc"), "a") as f:
             f.write("export JAVA_HOME=%s\n" % home)
 

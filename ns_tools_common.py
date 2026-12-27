@@ -372,12 +372,14 @@ def run_as_user(user, action):
             os.environ.update(HOME=account.pw_dir, USER=user, LOGNAME=user, SHELL=shell)
             os.chdir(account.pw_dir)
             # root's PATH misses Homebrew, nvm, conda and similar, and its JAVA_HOME is not the user's
-            own = shell_env(shell, ["PATH", "JAVA_HOME"], "-lic")
-            if own.get("PATH"):
-                os.environ["PATH"] = own["PATH"] + os.pathsep + os.environ.get("PATH", "")
             os.environ.pop("JAVA_HOME", None)
-            if own.get("JAVA_HOME"):
-                os.environ["JAVA_HOME"] = own["JAVA_HOME"]
+            # a Linux terminal reads .bashrc on top of what logging in has set; a login shell alone can skip that file
+            for flags in ("-lic",) if OS == "mac" else ("-lic", "-ic"):
+                own = shell_env(shell, ["PATH", "JAVA_HOME"], flags)
+                if own.get("PATH"):
+                    os.environ["PATH"] = own["PATH"] + os.pathsep + os.environ.get("PATH", "")
+                if own.get("JAVA_HOME"):
+                    os.environ["JAVA_HOME"] = own["JAVA_HOME"]
             with os.fdopen(write_fd, "w", encoding="utf-8") as out:
                 for row in action():
                     out.write(json.dumps(row) + "\n")
