@@ -11,7 +11,7 @@ import ns_tools_common as c
 import ns_tools_manage as m
 
 
-SNOWFLAKE = "Driver={%s};Server=localhost;Port=%d;Account=x;uid=u;pwd=p;login_timeout=10"
+SNOWFLAKE = "Driver=%s;Server=localhost;Port=%d;Account=x;uid=u;pwd=p;login_timeout=10"
 
 
 class SystemTest(unittest.TestCase):
@@ -169,9 +169,9 @@ class LinuxStore(SystemTest):
 
         def start():
             server.reset()
-            subprocess.run(["timeout", "-k", "5", "40", "dbus-run-session", "--", "xvfb-run", "-a", os.path.join(folder, "StorageExplorerExe"), "--no-sandbox"],
-                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.assertGreater(server.attempts, 0)
+            r = subprocess.run(["timeout", "-k", "5", "40", "dbus-run-session", "--", "xvfb-run", "-a", os.path.join(folder, "StorageExplorerExe"), "--no-sandbox"],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            self.assertGreater(server.attempts, 0, r.stdout[-3000:])
             return server.requests
         self.assertEqual(start(), [])
         with mock.patch.dict(os.environ, env, clear=True):
@@ -184,7 +184,7 @@ class LinuxStore(SystemTest):
     def test_snowflake_odbc(self):
         if not shutil.which("isql") or not c.snowflake_settings():
             self.skipTest("the Snowflake ODBC driver 3.x is not installed")
-        connect = ["isql", "-v", "-k", SNOWFLAKE % ("SnowflakeDSIIDriver", self.server.port)]
+        connect = ["isql", "-v", "-k", SNOWFLAKE % ("/usr/lib/snowflake/odbc/lib/libSnowflake.so", self.server.port)]
         before = read(c.snowflake_settings()[0])
         self.assertFalse(self.reaches_server(connect), self.output)
         for _ in range(2):
@@ -248,7 +248,7 @@ class WindowsMachine(SystemTest):
         if not c.snowflake_settings():
             self.skipTest("the Snowflake ODBC driver 3.x is not installed")
         connect = ["powershell", "-NoProfile", "-Command", "$c = New-Object System.Data.Odbc.OdbcConnection '%s'; "
-                   "try { $c.Open() } catch { $_.Exception.Message }" % (SNOWFLAKE % ("SnowflakeDSIIDriver", self.server.port))]
+                   "try { $c.Open() } catch { $_.Exception.Message }" % (SNOWFLAKE % ("{SnowflakeDSIIDriver}", self.server.port))]
         before = c.snowflake_registry(c.SNOWFLAKE_KEYS[0])
         with mock.patch.dict(os.environ, USERPROFILE=self.home):
             self.assertFalse(self.reaches_server(connect), self.output)
@@ -261,7 +261,7 @@ class WindowsMachine(SystemTest):
     def test_arduino(self):
         if not c.arduino_folders():
             self.skipTest("Arduino IDE 1.x is not installed")
-        fetch = [os.path.join(c.arduino_folders()[0], "arduino_debug.exe"), "--pref",
+        fetch = [os.path.join(c.arduino_folders()[0], "arduino_debug.exe"), "--pref", "sketchbook.path=" + self.home, "--pref",
                  "boardsmanager.additional.urls=%s/package_x_index.json" % self.server.url, "--install-boards", "x:y"]
         self.trust_in_windows()
         self.assertFalse(self.reaches_server(fetch), self.output)

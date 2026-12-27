@@ -10,7 +10,7 @@ Missing tools are skipped. List tools in NS_TEST_REQUIRE (comma-separated, or "a
 import json, os, re, shutil, subprocess, sys, unittest
 from unittest import mock
 
-from tests.support import InspectedServer, MACOS, Pki, REPO, SYSTEM_TESTS, WINDOWS, clean_env, temp_dir, write
+from tests.support import InspectedServer, MACOS, Pki, REPO, SYSTEM_TESTS, WINDOWS, clean_env, read, temp_dir, write
 import ns_tools_common as c
 import ns_tools_manage as m
 
@@ -245,8 +245,7 @@ class RealTools(unittest.TestCase):
         folder = os.environ.get("NS_TEST_JETBRAINS")
         if WINDOWS or MACOS or not folder:
             self.need("jetbrains", "no-such-tool")
-        launcher = next(launch for launch in json.load(open(os.path.join(folder, "product-info.json")))["launch"])["launcherPath"]
-        self.check([os.path.join(folder, launcher), "installPlugins", "org.example.none", self.server.url + "/plugins"],
+        self.check([os.path.join(folder, json.loads(read(os.path.join(folder, "product-info.json")))["launch"][0]["launcherPath"]), "installPlugins", "org.example.none", self.server.url + "/plugins"],
                    entry("JetBrains IDEs"), env=dict(XDG_CONFIG_HOME=os.path.join(self.home, ".config"),
                                                      XDG_CACHE_HOME=os.path.join(self.home, ".cache")))
 
