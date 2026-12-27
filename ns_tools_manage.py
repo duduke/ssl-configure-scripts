@@ -199,14 +199,24 @@ def _section(lines, start):
 
 def _undo_java():
     call = c.java_keytool()
-    if not call:
-        return
+    return _undo_java_store(call, "Java (keystore)") if call else []
+
+
+def _undo_user_java():
+    """Running as the user: what root's _undo_java does not reach."""
+    for store, call in c.java_installations():
+        if os.access(store, os.W_OK):
+            for step in _undo_java_store(call, c.USER_JAVA, " from " + store):
+                yield step
+
+
+def _undo_java_store(call, name, where=""):
     for alias in ("netskope-intermediate", "netskope-root"):
         if c.java_stored(call, alias):
             def delete(alias=alias):
                 r = call("-delete", "-alias", alias)
                 return (r.stdout + r.stderr).strip()[-300:] if r.returncode else None
-            yield Step("Java (keystore)", "%s removed" % alias, delete)
+            yield Step(name, "%s removed%s" % (alias, where), delete)
 
 
 def _undo_linux_store():
@@ -214,11 +224,11 @@ def _undo_linux_store():
     files = [os.path.join(folder, name + ext) for name in ("netskope-intermediate", "netskope-root", "netskope-cert-bundle")
              ] if folder else []
     files = [f for f in files if os.path.exists(f)]
-    if files:
+    if files or c.linux_store_links():
         def remove():
             for f in files:
                 os.unlink(f)
-            return _checked(update)
+            return _checked(c.fresh(update))
         yield Step("Linux OS store", "Netskope certificates removed", remove)
 
 
@@ -257,6 +267,9 @@ def undo_steps(machine=True, personal=True):
             yield step
         for step in _undo_curlrc():
             yield step
+        if not machine and "keytool" in methods:
+            for step in _undo_user_java():
+                yield step
     if machine:
         undo = dict(keytool=_undo_java, linux_store=_undo_linux_store, winget=_undo_winget)
         for method in undo:

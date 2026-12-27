@@ -66,6 +66,8 @@ MDM agents run as root or SYSTEM, but most tools keep their settings in a person
 * **macOS/Linux as root:** the Java keystore, Linux OS store and Livepatch steps run as root. Everything else runs as
   the logged-in user, with that user's `PATH`. Use `--user NAME` to choose the account. If nobody is logged in, the
   script changes nothing and exits `2`. Use `--user root` to configure root itself.
+  If the user's `PATH` or `JAVA_HOME` leads to another Java that belongs to them, as with SDKMAN, that one is configured
+  too, running as the user. Other Java versions they have installed are not; run the script again after switching.
 * **Windows as SYSTEM:** settings become machine-wide environment variables, which apply to every user. Mercurial and
   curl have no such variable, so their files go into the profile of the logged-in user, also over Remote Desktop, or of
   `--user NAME`. If nobody is logged in, those two fail and the rest is still done.

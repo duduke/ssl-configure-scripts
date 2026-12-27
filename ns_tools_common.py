@@ -350,11 +350,6 @@ def shell_env(shell, names, flags):
     return {name: value for name, value in found if value}
 
 
-def user_path(shell):
-    """PATH as the user's own shell sets it. root's PATH misses Homebrew, nvm, conda and similar."""
-    return shell_env(shell, ["PATH"], "-lic").get("PATH")
-
-
 def run_as_user(user, action):
     """macOS/Linux, running as root: run `action` in a child process that has become `user`, so that settings land in
     that user's home folder and the files belong to them. `action` returns or yields (name, status, detail) rows."""
@@ -376,9 +371,13 @@ def run_as_user(user, action):
                     del os.environ[var]
             os.environ.update(HOME=account.pw_dir, USER=user, LOGNAME=user, SHELL=shell)
             os.chdir(account.pw_dir)
-            path = user_path(shell)
-            if path:
-                os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
+            # root's PATH misses Homebrew, nvm, conda and similar, and its JAVA_HOME is not the user's
+            own = shell_env(shell, ["PATH", "JAVA_HOME"], "-lic")
+            if own.get("PATH"):
+                os.environ["PATH"] = own["PATH"] + os.pathsep + os.environ.get("PATH", "")
+            os.environ.pop("JAVA_HOME", None)
+            if own.get("JAVA_HOME"):
+                os.environ["JAVA_HOME"] = own["JAVA_HOME"]
             with os.fdopen(write_fd, "w", encoding="utf-8") as out:
                 for row in action():
                     out.write(json.dumps(row) + "\n")
@@ -617,6 +616,9 @@ def same_cert(pem_a, pem_b):
         return False
 
 
+NO_KEYTOOL = "keytool not found"
+
+
 def java_keytool():
     """A function that runs keytool on the right keystore, or None when Java is not installed."""
     java_home = os.environ.get("JAVA_HOME")
@@ -632,18 +634,57 @@ def java_keytool():
     return lambda *args: subprocess.run([keytool] + list(args) + store, capture_output=True, text=True, errors="replace")
 
 
+def java_installations():
+    """(keystore, function that runs its keytool on it) of $JAVA_HOME and of the java on PATH. Asks java itself where it
+    lives, because the command can be a wrapper, as with jenv, asdf or mise."""
+    found = {}
+    java_home = os.environ.get("JAVA_HOME")
+    for java in (os.path.join(java_home, "bin", "java") if java_home else None, find_exe("java")):
+        if not java or not os.path.exists(java):
+            continue
+        try:
+            r = subprocess.run([java, "-XshowSettings:properties", "-version"], capture_output=True, text=True,
+                               errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        home = re.search(r"^\s*java\.home = (.+?)\s*$", r.stdout + r.stderr, re.M)
+        if not home:
+            continue
+        store = os.path.realpath(os.path.join(home.group(1), "lib", "security", "cacerts"))
+        keytool = os.path.join(home.group(1), "bin", "keytool")
+        if os.path.exists(store) and os.path.exists(keytool):
+            found.setdefault(store, keytool)
+    return [(store, lambda *args, keytool=keytool, store=store: subprocess.run(
+        [keytool] + list(args) + ["-storepass", "changeit", "-keystore", store],
+        capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)) for store, keytool in found.items()]
+
+
+USER_JAVA = "Java (the user's own)"
+
+
+def java_import_for_user(bundle):
+    """Running as the user after root's own import: yield a row for each Java of theirs that root's import did not reach,
+    for example one from SDKMAN. Never run this as root, because the user can replace these programs."""
+    for store, call in java_installations():
+        if os.access(store, os.W_OK):
+            ok, detail = java_import(bundle, call)
+            yield USER_JAVA, "ok" if ok else "fail", "%s: %s" % (store, detail)
+        elif not all(same_cert(java_stored(call, alias) or "", pem) for alias, pem in netskope_certs(bundle)):
+            yield USER_JAVA, "manual", "%s belongs to another account; import the certificates there by hand" % store
+
+
 def java_stored(call, alias):
     """PEM text of the certificate stored under an alias, or None."""
     r = call("-exportcert", "-rfc", "-alias", alias)
     return r.stdout[r.stdout.index("-----BEGIN"):] if r.returncode == 0 and "-----BEGIN" in r.stdout else None
 
 
-def java_import(bundle):
+def java_import(bundle, call=None):
     """keytool imports a single certificate per call, so import only the Netskope Intermediate and Root.
     A certificate already stored under the same alias is replaced when it differs (tenant CA rotation)."""
-    call = java_keytool()
+    call = call or java_keytool()
     if not call:
-        return False, "keytool not found"
+        return False, NO_KEYTOOL
 
     def import_cert(alias, pem):
         fd, tmp = tempfile.mkstemp(suffix=".pem")
@@ -677,6 +718,18 @@ def java_import(bundle):
     return ok_all, "; ".join(msgs)
 
 
+def fresh(update):
+    """The update command for when certificates were removed or replaced. Without --fresh, Debian's tool only looks at which
+    names are new, so it keeps links to deleted certificates and leaves the old ones in its copy for Java."""
+    return ["update-ca-certificates", "--fresh"] if update[0] == "update-ca-certificates" else update
+
+
+def linux_store_links():
+    """Links that Debian's update tool makes to the Netskope certificates and can leave behind."""
+    return [path for path in ("/etc/ssl/certs/netskope-intermediate.pem", "/etc/ssl/certs/netskope-root.pem")
+            if os.path.islink(path)]
+
+
 def linux_store():
     """(folder, file extension, update command) of the OS certificate store."""
     if shutil.which("update-ca-certificates"):
@@ -695,6 +748,8 @@ def linux_store_install(bundle):
     try:
         for name, pem in netskope_certs(bundle):
             dest = os.path.join(dest_dir, name + ext)
+            if (os.path.exists(dest) or linux_store_links()) and not same_cert(read_text(dest), pem):
+                cmd = fresh(cmd)
             with open(dest, "w", encoding="ascii") as f:
                 f.write(pem)
             os.chmod(dest, 0o644)
@@ -901,7 +956,20 @@ def apply_tools(tools, bundle, user=None):
         return [(t["name"],) + apply_tool(t, bundle) for t in tools]
     machine, per_user = by_scope(tools)
     results = [(t["name"],) + apply_tool(t, bundle) for t in machine]
-    return results + (run_as_user(user, lambda: ((t["name"],) + apply_tool(t, bundle) for t in per_user)) if per_user else [])
+    java = [t["name"] for t in machine if t["method"] == "keytool"]
+
+    def personal():
+        for t in per_user:
+            yield (t["name"],) + apply_tool(t, bundle)
+        if java:
+            for row in java_import_for_user(bundle):
+                yield row
+    if per_user or java:
+        rows = run_as_user(user, personal)
+        if any(row[0] == USER_JAVA for row in rows):       # then it does not matter that root has no Java
+            results = [row for row in results if row[0] not in java or row[2] != NO_KEYTOOL]
+        results += rows
+    return results
 
 
 def by_scope(tools):
