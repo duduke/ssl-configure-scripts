@@ -240,7 +240,7 @@ class Dispatch(Base):
 
     def test_every_entry_uses_a_known_method(self):
         known = {"env", "cmd", "curlrc", "keytool", "linux_store", "winget", "node_sysca", "yarn", "hgrc",
-                 "manual", "os_store", "depends", "linux_store_hint"}
+                 "manual", "os_store", "depends"} | set(c.DESKTOP)
         names = set()
         for t in c.TOOLS:
             with self.subTest(t["name"]):
@@ -249,6 +249,7 @@ class Dispatch(Base):
                 self.assertIn("var" if t["method"] == "env" else "cmd" if t["method"] == "cmd" else "name", t)
                 self.assertNotIn(t["name"], names)
                 names.add(t["name"])
+                self.assertTrue(callable(getattr(c, t.get("find", "detect"))))
                 if t.get("needs_root"):
                     self.assertEqual(t.get("scope"), "machine")
 
@@ -428,6 +429,83 @@ class Uninstall(Base):
                 c.write_curlrc()
                 self.assertEqual([r[1] for r in self.undo()], ["undone"])
                 self.assertEqual(read(path) if text else os.path.exists(path), text or False)
+
+
+class DesktopApplications(Base):
+    """What the real applications in test_tools and test_system do not show."""
+
+    def config(self, *parts):
+        path = os.path.join(c.app_config_dir(), *parts)
+        os.makedirs(path)
+        return path
+
+    def undo(self, steps):
+        self.assertEqual({step.run()[1] for step in steps}, {"undone"})
+
+    def test_absent_applications_are_not_failures(self):
+        for name in ("JetBrains", "Android Studio", "Azure Storage Explorer"):
+            with self.subTest(name), mock.patch.object(c, "android_studios", return_value=[]):
+                self.assertEqual(c.apply_tool(self.tool(name), self.pki.bundle)[0], "info")
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".gradle")))
+
+    def test_gradle_properties_come_back_byte_for_byte(self):
+        self.config("Google", "AndroidStudio2026.2")
+        path = write(c.gradle_properties(), "org.gradle.jvmargs=-Xmx2g\n# systemProp.javax.net.ssl.trustStore=old")
+        before = read(path)
+        for _ in range(2):
+            self.assertEqual(c.gradle_configure(self.pki.bundle)[0], "ok")
+        self.assertEqual(read(path).count("\nsystemProp.javax.net.ssl.trustStore="), 1)
+        self.undo(m._undo_gradle())
+        self.assertEqual(read(path), before)
+        self.assertFalse(os.path.exists(c.gradle_store(path)))
+
+    def test_own_gradle_trust_store_is_left_alone(self):
+        self.config("Google", "AndroidStudio2026.2")
+        for line in ("systemProp.javax.net.ssl.trustStore=/own", "org.gradle.jvmargs=-Djavax.net.ssl.trustStore=/own"):
+            with self.subTest(line):
+                path = write(c.gradle_properties(), line + "\n")
+                self.assertEqual(c.gradle_configure(self.pki.bundle)[0], "manual")
+                self.assertEqual(read(path), line + "\n")
+
+    def test_java_store_is_readable_by_keytool(self):
+        if not c.find_exe("keytool"):
+            self.skipTest("keytool is not installed")
+        path = os.path.join(self.home, "x.jks")
+        c.write_java_store(path, c.netskope_certs(self.pki.bundle))
+        out = subprocess.run([c.find_exe("keytool"), "-exportcert", "-rfc", "-alias", "netskope-root", "-keystore", path,
+                              "-storepass", "changeit"], stdout=subprocess.PIPE, text=True).stdout
+        self.assertTrue(c.same_cert(out[out.index("-----BEGIN"):], read(self.pki.root)))
+
+    @unittest.skipIf(WINDOWS, "uses shell stubs")
+    def test_jetbrains_uses_the_java_of_the_ide(self):
+        config = self.config("JetBrains", "PyCharm2026.3")
+        self.config("JetBrains", "consentOptions")
+        self.assertEqual(c.jetbrains_configs(), [config])
+        keytool = os.path.join(self.home, "ide", "jbr", "bin", "keytool")
+        os.chmod(write(keytool, "#!/bin/sh\n"), 0o755)
+        write(os.path.join(c.app_cache_dir(), "JetBrains", "PyCharm2026.3", ".home"), os.path.join(self.home, "ide"))
+        with mock.patch.object(c, "find_exe", return_value=None), mock.patch.dict(os.environ):
+            os.environ.pop("JAVA_HOME", None)
+            self.assertEqual(c.jetbrains_keytool(config), keytool)
+            with mock.patch.object(c, "is_windows_system", return_value=True), mock.patch.object(c, "app_cache_dir", return_value=c.app_cache_dir()):
+                self.assertIsNone(c.jetbrains_keytool(config), "SYSTEM ran a program from the user's folder")
+
+    def test_storage_explorer_keeps_other_certificates(self):
+        config = self.config("StorageExplorer")
+        other = write(os.path.join(config, "certs", "own.pem"), "x")
+        self.assertEqual(c.storage_explorer_configure(self.pki.bundle)[0], "ok")
+        self.assertEqual(len(os.listdir(os.path.dirname(other))), 3)
+        self.undo(m._undo_storage_explorer())
+        self.assertEqual(os.listdir(os.path.dirname(other)), ["own.pem"])
+
+    def test_names_from_earlier_versions_still_count(self):
+        old = {"win": "Docker", "mac": "NuGet (Linux/Mac)", "linux": "Linux OS store (Zypper, VMs)"}[c.OS]
+        self.assertEqual(sum(c.named_in(t, [old]) for t in c.tools_for_this_os()), 1)
+
+    def test_suse_store(self):
+        with mock.patch.object(c.shutil, "which", side_effect=lambda name: name == "update-ca-certificates"), \
+                mock.patch.object(c.os.path, "isdir", side_effect=lambda path: path == "/etc/pki/trust/anchors"):
+            self.assertEqual(c.linux_store()[:2], ("/etc/pki/trust/anchors", ".pem"))
 
 
 class Verify(Base):

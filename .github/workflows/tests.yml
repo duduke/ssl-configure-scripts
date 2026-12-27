@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, claude/project-thread-i4m5rt]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -36,11 +36,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            require: openssl,ruby,go,svn,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,gcloud,hg,keytool,java,mvn,gradle,oci,heroku
+            require: openssl,ruby,go,svn,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,gcloud,hg,keytool,java,mvn,gradle,oci,heroku,openai,dotnet
           - os: macos-latest
-            require: openssl,ruby,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,hg,keytool,java,mvn,gradle,oci,heroku
+            require: openssl,ruby,curl,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,hg,keytool,java,mvn,gradle,oci,heroku,openai,swift
           - os: windows-latest
-            require: openssl,ruby,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,hg,keytool,java,mvn,gradle,oci,heroku,gcloud,svn
+            require: openssl,ruby,git,requests,pip,az,aws,node,cargo,npm,pnpm,yarn1,yarn-berry,composer,conda,hg,keytool,java,mvn,gradle,oci,heroku,gcloud,svn,openai
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -63,7 +63,7 @@ jobs:
           java-version: 21
       - name: Install the tools the runner image lacks
         run: |
-          pip install requests mercurial oci-cli
+          pip install requests mercurial oci-cli openai
           npm install --global pnpm
           # on RUNNER_TEMP, because the global folder of Windows runners is on a much slower disk
           npm install --prefix "$RUNNER_TEMP/heroku" heroku
@@ -105,3 +105,47 @@ jobs:
       - name: Machine-wide changes (Windows)
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: python -m unittest -v tests.test_system
+
+  desktop-linux:
+    name: desktop applications (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NS_TEST_SYSTEM: "1"
+      NS_TEST_REQUIRE: jetbrains
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install PyCharm, Azure Storage Explorer and Snowflake's ODBC driver
+        run: |
+          mkdir "$RUNNER_TEMP/ide" "$RUNNER_TEMP/explorer"
+          curl -fsSL "https://data.services.jetbrains.com/products/download?code=PY&platform=linux" | tar xz -C "$RUNNER_TEMP/ide" --strip-components=1
+          curl -fsSL https://github.com/microsoft/AzureStorageExplorer/releases/latest/download/StorageExplorer-linux-x64.tar.gz | tar xz -C "$RUNNER_TEMP/explorer"
+          echo "NS_TEST_JETBRAINS=$RUNNER_TEMP/ide" >> "$GITHUB_ENV"
+          echo "NS_TEST_STORAGE_EXPLORER=$RUNNER_TEMP/explorer" >> "$GITHUB_ENV"
+          curl -fsSL -o "$RUNNER_TEMP/snowflake.deb" https://sfc-repo.snowflakecomputing.com/odbc/linux/3.4.1/snowflake-odbc-3.4.1.x86_64.deb
+          sudo apt-get update -q && sudo apt-get install -y -q xvfb dbus-x11 libsecret-1-0 unixodbc "$RUNNER_TEMP/snowflake.deb"
+          # the driver's installer names a library version that this Ubuntu no longer has
+          sudo sed -i 's/libodbcinst.so.1/libodbcinst.so.2/' /usr/lib/snowflake/odbc/lib/simba.snowflake.ini
+      - run: python3 -m unittest -v tests.test_tools.RealTools.test_jetbrains_ide
+      - if: ${{ !cancelled() }}
+        run: sudo --preserve-env=NS_TEST_SYSTEM,NS_TEST_STORAGE_EXPLORER python3 -m unittest -v tests.test_system.LinuxStore
+
+  desktop-windows:
+    name: desktop applications (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      NS_TEST_SYSTEM: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Arduino IDE 1.8 and Snowflake's ODBC driver
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o arduino.zip https://downloads.arduino.cc/arduino-1.8.19-windows.zip
+          7z x -y arduino.zip > /dev/null && mv arduino-1.8.19 "/c/Program Files (x86)/Arduino"
+          curl -fsSL -o snowflake.msi https://sfc-repo.snowflakecomputing.com/odbc/win64/3.4.1/snowflake64_odbc-3.4.1.msi
+          powershell -Command "Start-Process msiexec -Wait -ArgumentList '/i','snowflake.msi','/qn'"
+      - run: python -m unittest -v tests.test_system.WindowsMachine.test_arduino tests.test_system.WindowsMachine.test_snowflake_odbc
