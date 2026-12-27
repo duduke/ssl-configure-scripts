@@ -7,9 +7,10 @@ selection of tools and builds the certificate bundle.
 
 Ship one folder containing `ns_deploy_tools.py`, `ns_tools_common.py`, `ns_tools_config.json`
 and `netskope-cert-bundle.pem`, then run one of the commands below. Add `ns_tools_manage.py` to use `--verify`
-or `--uninstall`. The interactive run leaves the bundle in `C:\ProgramData\Netskope\STAgent\download` (Windows),
-`/Library/Application Support/Netskope/STAgent/data` (macOS) or `/opt/netskope` (Linux), and the deployment puts it in
-the same place on each device.
+or `--uninstall`. The interactive run
+prints where it put the bundle. As root or SYSTEM, the deployment puts it in `C:\Netskope` (Windows) or `/opt/netskope`
+(macOS, Linux) on each device, and lets only administrators change that folder. See
+[Where the bundle is kept](usage.md#where-the-bundle-is-kept), also for devices set up with an earlier version.
 
     python ns_deploy_tools.py                     # bundle next to the script
     python ns_deploy_tools.py --bundle <path>     # or pass the bundle path

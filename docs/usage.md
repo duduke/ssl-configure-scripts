@@ -20,6 +20,22 @@ Linux: the script then still puts the per-user settings in your own account.
 
 Config (`ns_tools_config.json`) and log (`ns_tools.log`) are written next to the scripts, so the folder is portable.
 
+## Where the bundle is kept
+| The script runs | Windows | macOS and Linux |
+|-----------------|---------|-----------------|
+| as administrator, root (`sudo`) or SYSTEM | `C:\Netskope` | `/opt/netskope` |
+| as an ordinary user | `%USERPROFILE%\.netskope-dev-tools` | `~/.netskope-dev-tools` |
+
+* Whoever can change the bundle decides which certificates the tools trust. The script therefore lets only administrators
+  change `C:\Netskope` or `/opt/netskope`, and everybody read it. **This also applies if the folder existed before**: other
+  files in `C:\Netskope` can then become read-only for ordinary users.
+* A `netskope-cert-bundle.pem` that the script did not make stays as it is. The script's own bundle is then called
+  `netskope-cert-bundle-tools.pem`. Linux has one exception, because earlier versions used `/opt/netskope` too: the first
+  run replaces the file there and keeps the old one as `netskope-cert-bundle.pem.old`.
+* Earlier versions used the Netskope Client's own folders on Windows and macOS, which recent client versions protect by
+  default. **Run the script again on those devices**, or deploy again. It moves the settings of the tools you select to the
+  new folder, and `--uninstall` still puts back what was there before the first run. The old bundle stays where it was.
+
 ## API download
 macOS and Linux (use `python3` if there is no `python`):
 
@@ -71,8 +87,8 @@ you have set. The Docker check goes through Docker's background service, which i
     python ns_deploy_tools.py --uninstall                 # the same for MDM
 
 Puts back the value each setting had before the script first changed it, and removes settings that had none. Settings
-you changed afterwards are left alone. The earlier values are kept in `~/.netskope-dev-tools.json`, or next to the
-installed bundle for the machine-wide variables that Windows' SYSTEM account sets.
+you changed afterwards are left alone. The earlier values are kept in `~/.netskope-dev-tools.json`, or in
+`C:\Program Files\ssl-configure-scripts` for the settings that Windows' SYSTEM account makes.
 
 * The bundle stays, because other accounts may use it. The script prints its path so you can delete it.
 * It only touches settings it has a record of making. Settings made by a version without `--uninstall` have no record, so
@@ -90,5 +106,5 @@ installed bundle for the machine-wide variables that Windows' SYSTEM account set
 * After the tenant's CA is replaced, get the new bundle and run the script again.
 * Tools that cannot be automated (kubectl, Cursor, ...) are listed with instructions.
 * Configurations saved by an earlier version keep working. To add the tools that are new, run `ns_configure_tools.py` again.
-* `NS_BUNDLE_DIR` overrides where the bundle is installed (useful for testing).
+* `NS_BUNDLE_DIR` overrides where the bundle is installed (useful for testing). The script does not protect that folder.
 * Use a token limited to read access on the certificate endpoint, and rotate it if it was ever exposed (chat, ticket, script).

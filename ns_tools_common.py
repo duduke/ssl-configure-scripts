@@ -30,6 +30,8 @@ CONFIG_FILE = os.path.join(SCRIPT_DIR, "ns_tools_config.json")
 LOG_FILE = os.path.join(SCRIPT_DIR, "ns_tools.log")
 BUNDLE_NAME = "netskope-cert-bundle.pem"
 BUNDLE_LOCAL = os.path.join(SCRIPT_DIR, BUNDLE_NAME)
+OTHER_BUNDLE_NAME = "netskope-cert-bundle-tools.pem"      # used when somebody else's file already has the usual name
+BUNDLE_RECORD = "ns_tools_bundle.json"                    # next to the bundle: the checksum of what this script wrote
 
 
 def current_os():
@@ -44,16 +46,36 @@ def current_os():
 OS = current_os()
 
 
+# The machine's shared folder for the bundle. Not one of the Netskope Client's own folders: recent versions protect them.
+MACHINE_BUNDLE_DIR = r"C:\Netskope" if OS == "win" else "/opt/netskope"
+# where earlier versions of this script put it
+EARLIER_BUNDLE_DIR = {"win": r"C:\ProgramData\Netskope\STAgent\download",
+                      "mac": "/Library/Application Support/Netskope/STAgent/data"}.get(OS)
+
+
 def default_bundle_dir():
-    """Where the bundle is installed on this machine (same paths as the article).
+    """Where this run installs the bundle: with administrator or root rights in the machine's shared folder, else in the
+    user's home folder, because whoever can change the bundle decides which certificates everybody's tools trust.
     Set NS_BUNDLE_DIR to override (useful for testing or custom layouts)."""
-    if os.environ.get("NS_BUNDLE_DIR"):
-        return os.environ["NS_BUNDLE_DIR"]
-    if OS == "win":
-        return r"C:\ProgramData\Netskope\STAgent\download"
-    if OS == "mac":
-        return "/Library/Application Support/Netskope/STAgent/data"
-    return "/opt/netskope"
+    return os.environ.get("NS_BUNDLE_DIR") or (MACHINE_BUNDLE_DIR if is_admin() else own_bundle_dir())
+
+
+def own_bundle_dir():
+    return os.path.join(os.environ.get("USERPROFILE") or os.path.expanduser("~") if OS == "win" else os.path.expanduser("~"),
+                        ".netskope-dev-tools")
+
+
+def bundle_paths():
+    """Every place where this script may have installed the bundle, also in an earlier version."""
+    folders = [os.environ["NS_BUNDLE_DIR"]] if os.environ.get("NS_BUNDLE_DIR") else [
+        folder for folder in (MACHINE_BUNDLE_DIR, own_bundle_dir(), EARLIER_BUNDLE_DIR) if folder]
+    return [os.path.join(folder, name) for folder in folders for name in (BUNDLE_NAME, OTHER_BUNDLE_NAME)]
+
+
+def installed_bundle():
+    """The bundle that was installed last, or the one next to the script when there is none that can be read."""
+    found = [path for path in bundle_paths() if count_certs(path)]
+    return max(found, key=os.path.getmtime) if found else BUNDLE_LOCAL
 
 
 ALL = ("win", "mac", "linux")
@@ -237,16 +259,97 @@ def count_certs(path):
         return 0
 
 
+def _admin_only(path):
+    """Let only administrators change a file or folder, and everybody read it. Raises OSError when that fails."""
+    folder = os.path.isdir(path)
+    if OS != "win":
+        os.chown(path, 0, 0)
+        os.chmod(path, 0o755 if folder else 0o644)
+        return
+    administrators, system, users = "*S-1-5-32-544", "*S-1-5-18", "*S-1-5-32-545"         # the names are translated
+    steps = [["/setowner", administrators], ["/reset"]]        # /reset drops what was granted to anyone by name
+    if folder:
+        steps.append(["/inheritance:r", "/grant:r"] + [who + ":(OI)(CI)" + right for who, right in (
+            (administrators, "F"), (system, "F"), (users, "RX"))])
+    for step in steps:
+        r = run(["icacls", path] + step)
+        if r.returncode:
+            raise OSError("icacls: " + (r.stdout + r.stderr).strip()[-200:])
+
+
+def _protect_machine_folder(folder):
+    """Ordinary users may create folders on C:, so the folder can be there already and belong to one of them."""
+    # following a link could change the rights of, or write to, any folder that the maker of the link chose
+    linked = os.path.normcase(os.path.realpath(folder)) != os.path.normcase(folder) if OS == "win" else os.path.islink(folder)
+    if linked:
+        raise OSError("%s is a link to another folder" % folder)
+    _admin_only(folder)
+
+
+def _write_new(path, data):
+    """Write a file under a temporary name and move it into place, so that it never keeps the owner, the rights or the
+    link of a file that was there before, and no tool reads half of it."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if OS != "win":
+            os.chmod(tmp, 0o644)           # every user's tools must be able to read it
+        os.replace(tmp, path)
+    except OSError:
+        os.unlink(tmp)
+        raise
+
+
+def _checksum(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def _bundle_target(folder):
+    """The path to write the bundle to. People also keep a netskope-cert-bundle.pem of their own, for example in
+    C:\\Netskope, and point tools at it; that one is left alone."""
+    usual, other = os.path.join(folder, BUNDLE_NAME), os.path.join(folder, OTHER_BUNDLE_NAME)
+    if os.path.exists(other):
+        return other
+    if not os.path.lexists(usual):
+        return usual
+    try:
+        with open(os.path.join(folder, BUNDLE_RECORD), encoding="utf-8") as f:
+            if json.load(f).get("sha256") == _checksum(usual):
+                return usual
+    except (OSError, ValueError, AttributeError):
+        pass
+    if OS == "linux" and folder == MACHINE_BUNDLE_DIR and not os.path.exists(usual + ".old"):
+        # Earlier versions used this folder too and kept no record. Other users' tools may point at the file, so it has to
+        # stay up to date; in case it was not this script's, a copy is kept.
+        shutil.copyfile(usual, usual + ".old")
+        log("%s was replaced; the earlier file is kept as %s.old" % (usual, usual))
+        return usual
+    log("%s was not made by this script and is left alone; using %s" % (usual, other))
+    return other
+
+
 def install_bundle(src):
-    """Copy the bundle to the standard Netskope location (falls back to next to the script)."""
+    """Copy the bundle to default_bundle_dir(). If that is impossible, the tools use the file where it is."""
     dest_dir = default_bundle_dir()
     try:
         os.makedirs(dest_dir, exist_ok=True)
-        dest = os.path.join(dest_dir, BUNDLE_NAME)
-        if os.path.abspath(src) != os.path.abspath(dest):
-            shutil.copyfile(src, dest)
-            if OS != "win":
-                os.chmod(dest, 0o644)      # every user's tools must be able to read it
+        shared = dest_dir == MACHINE_BUNDLE_DIR and is_admin()
+        if shared:
+            _protect_machine_folder(dest_dir)
+        if same_value(os.path.abspath(src), os.path.abspath(os.path.join(dest_dir, os.path.basename(src)))):
+            if shared:
+                _admin_only(src)
+            return os.path.abspath(src)
+        with open(src, "rb") as f:
+            data = f.read()
+        dest = _bundle_target(dest_dir)
+        _write_new(dest, data)
+        if shared:
+            _admin_only(dest)              # on Windows a new file can belong to the person instead of to Administrators
+        if os.path.basename(dest) == BUNDLE_NAME:
+            _write_new(os.path.join(dest_dir, BUNDLE_RECORD), json.dumps(dict(sha256=_checksum(dest))).encode())
         return dest
     except OSError as e:
         log("WARNING: could not install the bundle in %s (%s). The tools will use %s, so do not move or delete it."
@@ -266,6 +369,14 @@ def is_windows_system():
 
 def is_root():
     return OS != "win" and os.geteuid() == 0
+
+
+def is_admin():
+    """Whether this process may change the whole machine. On Windows, an administrator's ordinary terminal may not."""
+    if OS != "win":
+        return is_root()
+    import ctypes
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
 
 
 def has_user_profile():
@@ -425,16 +536,30 @@ def run_as_user(user, action):
 
 # ------------------------------------------------------- remembering old values
 def state_file():
-    """Where the values that were there before are kept, for --uninstall: in the account they belong to, or next to the
-    bundle for the machine-wide settings that Windows' SYSTEM account makes."""
+    """Where the values that were there before are kept, for --uninstall: in the account they belong to, or for the
+    machine-wide settings that Windows' SYSTEM account makes, in Program Files. SYSTEM acts on what this file says, and
+    ordinary users can put files in a C:\\Netskope that was not protected yet, but never in Program Files."""
     if is_windows_system():
-        return os.path.join(default_bundle_dir(), "ns_tools_state.json")
+        folder = os.environ.get("NS_BUNDLE_DIR") or os.path.join(
+            os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files", "ssl-configure-scripts")
+        return os.path.join(folder, "ns_tools_state.json")
     return os.path.join(user_profile_dir() if OS == "win" else os.path.expanduser("~"), ".netskope-dev-tools.json")
 
 
+def earlier_state_file():
+    """Where earlier versions kept SYSTEM's values, or None when there is no such file."""
+    if not is_windows_system() or os.environ.get("NS_BUNDLE_DIR"):
+        return None
+    path = os.path.join(EARLIER_BUNDLE_DIR, "ns_tools_state.json")
+    return path if os.path.exists(path) else None
+
+
 def load_state():
+    path = state_file()
+    if not os.path.exists(path):
+        path = earlier_state_file() or path
     try:
-        with open(state_file(), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             state = json.load(f)
         return state if isinstance(state, dict) else {}
     except (OSError, ValueError):
@@ -443,13 +568,18 @@ def load_state():
 
 def save_state(state):
     path = state_file()
-    if not state:
+    if not state and earlier_state_file():
+        try:
+            os.unlink(earlier_state_file())
+        except OSError:
+            state = None              # the file is protected: an empty new one stops load_state() from reading it again
+    if state == {}:
         if os.path.exists(path):
             os.unlink(path)
         return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+        json.dump(state or {}, f, indent=2)
 
 
 def is_ours(value, record):
@@ -465,6 +595,10 @@ def same_value(a, b):
     return a == b or os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
+def in_earlier_folder(value):
+    return bool(EARLIER_BUNDLE_DIR) and same_value(value, os.path.join(EARLIER_BUNDLE_DIR, BUNDLE_NAME))
+
+
 def remember(key, current, applied, **extra):
     """Call before changing a setting. Keeps the value from before the script's first change, however often it runs."""
     state = load_state()
@@ -472,6 +606,8 @@ def remember(key, current, applied, **extra):
     if is_ours(current, record):
         state[key] = dict(record, applied=applied)
     else:
+        if in_earlier_folder(current) and not count_certs(current):
+            current = None            # that folder is now closed to the tools, so there is no use in going back to it
         state[key] = dict(previous=current, applied=applied, **extra)
     try:
         save_state(state)

@@ -7,6 +7,9 @@ Besides the automated tests, the scripts ran behind Netskope on one Windows 10 a
 `--verify`, `--uninstall`, and the MDM script as SYSTEM and as root. The certificate download worked against one real
 tenant, from Windows; the tests use a local mock server.
 
+Those runs used the earlier folders for the bundle. `C:\Netskope` and `/opt/netskope`, their protection, and the move from the
+earlier folder as SYSTEM are covered by the automated tests only.
+
 Not tried: a deployment by a real MDM agent, a Mac behind Netskope, a project sync inside Android Studio, Sourcetree
 itself, and the tools marked "configured" in the [list of supported tools](supported-tools.md). Test on a few devices before a wide deployment.
 
