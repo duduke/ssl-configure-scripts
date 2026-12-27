@@ -1,7 +1,8 @@
 # ssl-configure-scripts
 
-Scripts for Linux, macOS and Windows that detect popular CLI tools, libraries and frameworks on a device that goes
-through SSL inspection (MITM), and configure them to trust the Netskope certificate bundle.
+Scripts for Windows, macOS and Linux that detect popular developer tools and desktop applications on a device that goes
+through SSL inspection (MITM), and configure them to trust the Netskope certificate bundle. They can also check that the
+tools connect, and undo the settings. They need only Python 3.8 or later.
 
 To configure a tool by hand, or to read about one that the scripts can't configure, see the
 [SSL inspection guides for development and CLI tools](docs/ssl-inspection-guides.md).
@@ -16,15 +17,66 @@ To configure a tool by hand, or to read about one that the scripts can't configu
 | [`docs/ssl-inspection-guides.md`](docs/ssl-inspection-guides.md) | Manual instructions for each tool, on Windows, macOS and Linux. |
 | `tests/` | Automated tests. See [Tests](#tests). |
 
-Configures developer tools (git, npm, pip, AWS CLI, gcloud, Java, JetBrains IDEs, ...) to trust the Netskope SSL-inspection
-certificate bundle. Standard library only, Python 3.8+. Windows, macOS, Linux.
+## Supported tools
+| Tool | Windows | macOS | Linux | `--verify` |
+|------|---------|-------|-------|------------|
+| OpenSSL, Ruby | tested | tested | tested | yes |
+| cURL, Git, Mercurial | tested | tested | tested | yes |
+| Python Requests, pip, Azure CLI, OpenAI for Python | tested | tested | tested | yes |
+| Oracle Cloud CLI | tested | tested | tested | no |
+| AWS CLI, Boto3 | tested | tested | tested | AWS CLI |
+| Node.js, npm, pnpm, Yarn 1 and 2+ | tested | tested | tested | yes |
+| Heroku CLI | tested | tested | tested | no |
+| Composer, Conda, Cargo | tested | tested | tested | yes |
+| Java (admin), with Maven and Gradle | tested | tested | tested | Java |
+| Google Cloud CLI | tested | configured | tested | yes |
+| Subversion | tested | configured | tested | yes |
+| Go | OS store | OS store | tested | yes |
+| GitLab CLI | OS store | OS store | configured | no |
+| NuGet | OS store | OS store | tested | yes |
+| Docker | OS store | OS store | tested, through the OS store | yes |
+| Fastlane, Amplify, Salesforce CLI, Shopify CLI, Volta | configured | configured | configured | no |
+| Swift Package Manager | - | tested | - | no |
+| WinGet (admin) | configured | - | - | no |
+| Linux OS store (admin), for Yum, DNF, Zypper | - | - | tested | no |
+| Ubuntu Livepatch (admin) | - | - | configured | no |
+| JetBrains IDEs | configured, tried by hand | configured | tested | no |
+| Android Studio, with its Gradle builds | configured, tried by hand | configured | configured | no |
+| Azure Storage Explorer | configured, tried by hand | configured | tested | no |
+| Sourcetree | through Git | configured | - | no |
+| Snowflake ODBC driver 3.x (admin) | tested | - | tested | no |
+| Arduino IDE 1.x (admin) | tested | - | - | no |
+| Visual Studio Code, GitHub Copilot | OS store | OS store | OS store | no |
+
+* **tested**: the automated tests run the real tool. It refuses an inspected connection first, and accepts it once the
+  script has configured it.
+* **configured**: the script makes the setting, but the real tool was not tried with it.
+* **tried by hand**: checked in the application, behind Netskope.
+* **OS store**: the tool reads the operating system's certificates, so the script changes nothing. On Windows and macOS
+  the Netskope client installs the certificate there. On Linux, the script's Linux OS store entry does.
+* **admin**: this step needs administrator or root rights.
+
+The scripts have no setting for kubectl, Cursor, Arduino IDE 2.x, and the Snowflake driver 4.x or on macOS. See
+[Tool-specific behaviour](#tool-specific-behaviour-verified-against-current-vendor-docs-nov-2026).
 
 ## Quick start
-    export NETSKOPE_API_TOKEN=<token with read access to /api/v2/services/certs/subordinates>
+macOS and Linux (use `python3` if there is no `python`):
+
+    export NETSKOPE_API_TOKEN=<token>
     python ns_configure_tools.py --tenant mytenant.eu.goskope.com
+
+Windows (Command Prompt):
+
+    set NETSKOPE_API_TOKEN=<token>
+    python ns_configure_tools.py --tenant mytenant.eu.goskope.com
+
+Then open a new terminal and check the result with `python ns_configure_tools.py --verify`.
 
 No token? Run `python ns_configure_tools.py` and point it at the Root and Intermediate certificates you downloaded
 from **Settings > Manage > Certificates > Signing CA**. Details below.
+
+Run it as yourself. For the steps marked "admin", use an administrator's terminal on Windows, or `sudo` on macOS and
+Linux: the script then still puts the per-user settings in your own account.
 
 Config (`ns_tools_config.json`) and log (`ns_tools.log`) are written next to the scripts, so the folder is portable.
 
@@ -40,26 +92,27 @@ Config (`ns_tools_config.json`) and log (`ns_tools.log`) are written next to the
 Options: `--bundle PATH`, `--tenant HOST`, `--all` (no per-tool questions), `--dry-run` (change nothing, only log).
 
 ### API download
-    set NETSKOPE_API_TOKEN=<token>           (Windows)      export NETSKOPE_API_TOKEN=<token>   (macOS/Linux)
-    python ns_configure_tools.py --tenant mytenant.eu.goskope.com
+The [quick start](#quick-start) shows the commands.
 
 * Endpoint: `GET https://<tenant>/api/v2/services/certs/subordinates?purpose=tenant_ca`. **It is not in Netskope's
   public documentation.** It was taken from a community script (ns-toconnor/ssl-configure-script), so confirm it
   with Netskope before relying on it. It worked with one real tenant.
-* The token needs read access to `/api/v2/services/certs/subordinates`. A Bearer header is tried first, then the
-  `Netskope-Api-Token` header.
+* The token needs read access to `/api/v2/services/certs/subordinates`. Tenants with the newer roles (RBAC v3) create it as
+  a **Service Account** under **Settings > Administration > Administrators & Roles**. The organization key is not such a
+  token. A Bearer header is tried first, then the `Netskope-Api-Token` header.
 * The token is read from `NETSKOPE_API_TOKEN` or a hidden prompt. It is never written to the config, the log or the
   screen. Only the tenant host name is saved in `ns_tools_config.json`.
 * No tenant is built in. Give yours with `--tenant`, the `NETSKOPE_TENANT` variable or at the prompt; later runs reuse
   the saved one. `ns_deploy_tools.py` never contacts a tenant: it installs the bundle you ship with it.
 * TLS verification is always on. If the call fails (bad token, wrong scope, network), the script says why and falls
   back to the manual steps.
-* `ns_deploy_tools.py` never downloads anything. Ship it the finished bundle.
 
 ## 2. MDM deployment
 Ship one folder containing `ns_deploy_tools.py`, `ns_tools_common.py`, `ns_tools_config.json`
 and `netskope-cert-bundle.pem`, then run one of the commands below. Add `ns_tools_manage.py` to use `--verify`
-or `--uninstall`.
+or `--uninstall`. The interactive run leaves the bundle in `C:\ProgramData\Netskope\STAgent\download` (Windows),
+`/Library/Application Support/Netskope/STAgent/data` (macOS) or `/opt/netskope` (Linux), and the deployment puts it in
+the same place on each device.
 
     python ns_deploy_tools.py                     # bundle next to the script
     python ns_deploy_tools.py --bundle <path>     # or pass the bundle path
@@ -115,8 +168,6 @@ installed bundle for the machine-wide variables that Windows' SYSTEM account set
 * Ubuntu Livepatch keeps its setting.
 * As root, the script undoes the settings of one user, chosen as for a deployment. Run it once per user.
 
-For `--verify` and `--uninstall` through MDM, also ship `ns_tools_manage.py`.
-
 ## Tool-specific behaviour (verified against current vendor docs, Nov 2026)
 * **Yarn** is version-aware. Classic (1.x) gets `cafile`, Berry (2+) gets `httpsCaFilePath` in the home folder's `.yarnrc.yml`. Berry also needs
   `NODE_EXTRA_CA_CERTS`, which the NodeJS entry sets.
@@ -169,6 +220,9 @@ For `--verify` and `--uninstall` through MDM, also ship `ns_tools_manage.py`.
 * The config is OS-specific. Create one per OS. The deploy script refuses a config from another OS.
 * Some steps need admin/root (Java keystore, Linux OS store, WinGet, Snowflake, Arduino). Run the MDM job with those rights.
 * Environment variables apply to **new** terminals only.
+* On macOS and Linux the variables go into `.zshrc` (macOS) or `.bashrc` and an existing `.zshrc` (Linux). Other shells,
+  such as fish, and applications started from the desktop don't read them.
+* After the tenant's CA is replaced, get the new bundle and run the script again.
 * Tools that cannot be automated (kubectl, Cursor, ...) are listed with instructions.
 * Configurations saved by an earlier version keep working. To add the tools that are new, run `ns_configure_tools.py` again.
 * `NS_BUNDLE_DIR` overrides where the bundle is installed (useful for testing).
@@ -188,6 +242,9 @@ folders. Tools that are not installed are skipped.
 variable too. GitHub Actions runs everything on Linux, macOS and Windows for each pull request, and weekly.
 
 ## Status
-The certificate download API worked against one real tenant, from Windows. The tests use a local mock server.
-Not covered by tests: a real MDM agent, Ubuntu Livepatch (stub command only), GitLab CLI, Fastlane, Amplify, Salesforce
-CLI and Shopify CLI. Test before wide deployment.
+Besides the automated tests, the scripts ran behind Netskope on one Windows 10 and one Ubuntu 26.04 machine: configure,
+`--verify`, `--uninstall`, and the MDM script as SYSTEM and as root. The certificate download worked against one real
+tenant, from Windows; the tests use a local mock server.
+
+Not tried: a deployment by a real MDM agent, a Mac behind Netskope, a project sync inside Android Studio, Sourcetree
+itself, and the tools marked "configured" [above](#supported-tools). Test on a few devices before a wide deployment.

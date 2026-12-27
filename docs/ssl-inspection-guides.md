@@ -81,11 +81,18 @@ A set of Python scripts detects the tools below on a machine and configures most
 - `ns_deploy_tools.py` - unattended, for MDM. No prompts, no scanning and no downloads: it replays the saved selection with a ready bundle.
 - Both accept `--verify`, which checks that the tools connect through the inspection, and `--uninstall`, which removes the settings again.
 
-The scripts also configure these desktop applications: the JetBrains IDEs, Android Studio (including its Gradle builds), Azure Storage Explorer, Sourcetree on Mac, the Snowflake ODBC driver 3.x on Windows and Linux, and Arduino IDE 1.x on Windows. The applications don't have to be configured by hand then, but restart them afterwards.
+The scripts cover most of the tools in this guide on Windows, macOS and Linux, including desktop applications such as the JetBrains IDEs, Android Studio and Azure Storage Explorer. The [list of supported tools](../README.md#supported-tools) shows each tool, and where it was tested. A tool that the scripts have configured doesn't need the manual steps below. Open a new terminal and restart desktop applications afterwards.
 
-The scripts do not configure `kubectl` and Cursor. Use the instructions below for those. GitHub Copilot and Visual Studio Code read the operating system certificate store, so they have no setting of their own to change. Maven and Gradle are covered by importing the certificates into the Java keystore, which the scripts do.
+These still need the steps below:
 
-**NOTE:** The scripts are tested automatically on Linux, macOS and Windows. The README lists the tools that the tests do not cover, so try the scripts on a test machine before a wide deployment.
+- **Kubernetes** and **Cursor**: no setting on the device is enough.
+- **Snowflake ODBC driver** on MacOS, and version 4.x.
+- **Certificates inside Docker images and containers.**
+- **SwiftPM** with Xcode older than 12.5.
+
+GitHub Copilot, Visual Studio Code and Docker Desktop read the operating system certificate store, so the scripts change nothing for them. There is no known method for Arduino IDE 2.x.
+
+**NOTE:** The scripts are tested automatically on Linux, macOS and Windows. The README also lists what was not tested, so try the scripts on a test machine before a wide deployment.
 
 ## Certificate Bundle
 
@@ -169,13 +176,13 @@ Libraries that many tools share, and the package and update tools of the operati
 
 The OpenSSL backend is used by other tools and libraries (such as [**Ruby**](#ruby)), and some tools that do not use OpenSSL read the same `SSL_CERT_FILE` variable (such as [**golang**](#golang), depending on its version). Configuring OpenSSL should cover those tools as well.
 
-- **Windows** (covered by the [configure script](#configure-scripts)):
+- **Windows**:
 
 ```bash
 setx SSL_CERT_FILE C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
 ```
 
-- **Mac** (covered by the [configure script](#configure-scripts)):
+- **Mac**:
 
 ```bash
 export SSL_CERT_FILE=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
@@ -325,7 +332,7 @@ Git and the other version control clients.
 The “git” cli tool used to access GitHub repositories has a different behavior based on the version of the CLI tool.
 
 - **Windows**:    
-Git Ver \<2.14 (covered by the [configure script](#configure-scripts)):
+Git Ver \<2.14:
 
 ```none
 setx GIT_SSL_CAINFO C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
@@ -340,7 +347,7 @@ git config --global http.sslbackend schannel
 This means that it will use the Windows certificate storage mechanism and you don't need to explicitly configure the curl CA storage (http.sslCAInfo) mechanism.    
 This setting, can also be controlled during the installation of Git on Windows.
 
-- **Mac** (covered by the [configure script](#configure-scripts)):
+- **Mac**:
 
 ```bash
 export GIT_SSL_CAINFO=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
@@ -465,13 +472,13 @@ Language runtimes and the tools that download dependencies for them.
 The REQUESTS library (<https://pypi.org/project/requests/>) is a very popular library used to perform HTTP/S requests.    
 Due to the popularity of Python and the Requests library, it is used by many development and CLI tools. It is also used by [**AZcli the Microsoft Azure CLI tool**](#azure-cli-azcli).
 
-- **Windows** (covered by the [configure script](#configure-scripts)):
+- **Windows**:
 
 ```none
 setx REQUESTS_CA_BUNDLE C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
 ```
 
-- **Mac** (covered by the [configure script](#configure-scripts)):
+- **Mac**:
 
 ```none
 export REQUESTS_CA_BUNDLE=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
@@ -533,13 +540,13 @@ Reference: <https://docs.conda.io/projects/conda/en/latest/user-guide/troublesho
 
 [Node.js](https://nodejs.org/en) is a cross-platform, open-source server environment that can run on Windows, Linux, Unix, macOS, and more. Node.js is a back-end JavaScript runtime environment, runs on the V8 JavaScript engine, and executes JavaScript code outside a web browser.
 
-- **Windows** (covered by the [configure script](#configure-scripts)):
+- **Windows**:
 
 ```none
 setx NODE_EXTRA_CA_CERTS C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
 ```
 
-- **Mac** (covered by the [configure script](#configure-scripts)):
+- **Mac**:
 
 ```none
 export NODE_EXTRA_CA_CERTS=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
@@ -575,13 +582,13 @@ Reference: [https://nodejs.org/api/cli.html#node\_extra\_ca\_certsfile](https://
 
 [npm](https://www.npmjs.com/) is a package manager for the NodeJS JavaScript programming language maintained by npm, Inc. npm is the default package manager for the JavaScript runtime environment Node.js and is included as a recommended feature in the Node.js installer.
 
-- **Windows** (covered by the [configure script](#configure-scripts)):
+- **Windows**:
 
 ```none
 npm config set cafile C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
 ```
 
-- **Mac** (covered by the [configure script](#configure-scripts)):
+- **Mac**:
 
 ```none
 npm config set cafile /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
@@ -712,13 +719,13 @@ Reference: <https://forums.swift.org/t/xcode-not-follows-system-proxy-settings-t
 
 [Composer](https://getcomposer.org/) is an application-level dependency manager for the PHP programming language that provides a standard format for managing dependencies of PHP software and required libraries. It was developed by Nils Adermann and Jordi Boggiano, who continue to manage the project.
 
-- **Windows** (covered by the [configure script](#configure-scripts)):
+- **Windows**:
 
 ```none
 composer config --global cafile "C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem"
 ```
 
-- **Mac** (covered by the [configure script](#configure-scripts)):
+- **Mac**:
 
 ```none
 bash -c "composer config --global cafile /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem"
@@ -901,13 +908,13 @@ Cloud provider CLIs, SDKs, drivers and container tooling.
 
 [The AWS Command Line Interface](https://aws.amazon.com/cli/) (AWS CLI) is a unified tool to manage your AWS services. With just one tool to download and configure, you can control multiple AWS services from the command line and automate them through scripts.
 
-- **Windows** (covered by the [configure script](#configure-scripts)):
+- **Windows**:
 
 ```none
 setx AWS_CA_BUNDLE C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
 ```
 
-- **Mac** (covered by the [configure script](#configure-scripts)):
+- **Mac**:
 
 ```none
 export AWS_CA_BUNDLE=/Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
@@ -933,13 +940,13 @@ Reference: <https://boto3.amazonaws.com/v1/documentation/api/latest/guide/config
 
 [The Google Cloud CLI](https://cloud.google.com/sdk/gcloud) is a set of tools to create and manage Google Cloud resources. You can use these tools to perform many common platform tasks from the command line or through scripts and other automation.
 
-- **Windows** (covered by the [configure script](#configure-scripts)):
+- **Windows**:
 
 ```none
 gcloud config set core/custom_ca_certs_file C:\ProgramData\Netskope\STAgent\download\netskope-cert-bundle.pem
 ```
 
-- **Mac** (covered by the [configure script](#configure-scripts)):
+- **Mac**:
 
 ```none
 gcloud config set core/custom_ca_certs_file /Library/Application\ Support/Netskope/STAgent/data/netskope-cert-bundle.pem
@@ -1133,7 +1140,7 @@ Development environments and the assistants that run inside them.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Visual Studio Code](#visual-studio-code) | ✅ | ✅ | ✅ |  |  | ✅ | [**git**](#git) |
 | [JetBrains Suite](#jetbrains-application-suites) | ✅ | ✅ | ✅ |  |  |  |  |
-| [Android Studio](#android-studio) | ✅ | ✅ | N/A |  |  |  |  |
+| [Android Studio](#android-studio) | ✅ | ✅ | ✅ |  |  |  |  |
 | [Cursor](#cursor) | ✅ | ✅ | ✅ | ✅ |  |  | [**NodeJS**](#nodejs) |
 | [GitHub Copilot](#github-copilot) | ✅ | ✅ | ✅ |  |  |  |  |
 | [Arduino IDE](#arduino-ide) |  | ✅ |  |  |  |  |  |
@@ -1223,6 +1230,20 @@ keytool -import -trustcacerts -file /Library/Application\ Support/Netskope/STAge
 systemProp.javax.net.ssl.trustStore=/Users/<username>/.gradle/netskope-truststore.jks
 systemProp.javax.net.ssl.trustStorePassword=changeit
 ```
+
+- **Linux**:
+
+  Use the same method as on Mac. The keystore to copy is `jbr/lib/security/cacerts` in the folder where you unpacked Android Studio, and the certificates are in `/opt/netskope/`:
+
+```bash
+mkdir -p ~/.gradle
+cp <android-studio-folder>/jbr/lib/security/cacerts ~/.gradle/netskope-truststore.jks
+chmod u+w ~/.gradle/netskope-truststore.jks
+keytool -import -trustcacerts -file /opt/netskope/nsroot.pem -alias custom-Root-CA -keystore ~/.gradle/netskope-truststore.jks
+keytool -import -trustcacerts -file /opt/netskope/nsintermediate.pem -alias custom-Intermediate-CA -keystore ~/.gradle/netskope-truststore.jks
+```
+
+  In `~/.gradle/gradle.properties`, the path is then `/home/<username>/.gradle/netskope-truststore.jks`.
 
 NOTE: `keytool` imports one certificate per command, so import the Netskope Root (`nsroot.pem`) and Intermediate (`nsintermediate.pem`) certificates as two separate files, each with its own alias. These are the files downloaded in the Certificate Bundle section. The commands ask for the keystore password. The default password of a JDK `cacerts` keystore is "changeit"; check it on your machine, because a managed installation may use another one.
 
