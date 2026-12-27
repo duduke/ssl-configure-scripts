@@ -74,7 +74,7 @@ TOOLS = [
          method="env", var="REQUESTS_CA_BUNDLE", platforms=ALL,
          note="Python 3.13+ enables strict X.509 checks; an older tenant CA without Authority Key Identifier fails with 'Missing Authority Key Identifier' even with the bundle set"),
     dict(name="OpenAI for Python", exes=["python", "python3"], method="env", var="SSL_CERT_FILE", platforms=ALL,
-         note="The OpenAI library reads SSL_CERT_FILE and ignores REQUESTS_CA_BUNDLE"),
+         note="The OpenAI library reads SSL_CERT_FILE and ignores REQUESTS_CA_BUNDLE. Recent versions also trust the OS store"),
     dict(name="AWS CLI / Boto3", exes=["aws"], method="env", var="AWS_CA_BUNDLE", platforms=ALL),
     dict(name="NodeJS / Amplify / Heroku / SFDX / Shopify / OpenAI(node)", exes=["node", "amplify", "heroku", "sfdx", "sf", "shopify"],
          method="env", var="NODE_EXTRA_CA_CERTS", platforms=ALL,
@@ -144,7 +144,7 @@ TOOLS = [
     dict(name="Android Studio (Gradle)", old_names=["Android Studio"], exes=[], find="android_studios", method="gradle_user", platforms=ALL,
          note="Points Gradle at a trust store made from the bundle, in gradle.properties of the user's Gradle folder"),
     dict(name="Azure Storage Explorer", exes=[], find="storage_explorer_configs", method="storage_explorer", platforms=ALL,
-         note="Known bug: imported certificates are ignored when the proxy source is 'System proxy'. Restart the application"),
+         note="Known bug: imported certificates can be ignored when the proxy source is 'System proxy', and the application switches to that by itself after a certificate error. If it was started behind Netskope before, check Edit > Configure Proxy. Restart the application"),
     dict(name="Arduino IDE 1.x", old_names=["Arduino IDE"], exes=[], find="arduino_folders", method="arduino", platforms=("win",),
          needs_root=True, scope="machine", note="Makes the IDE use the Windows store. No documented method exists for IDE 2.x"),
     dict(name="Snowflake ODBC", exes=[], find="snowflake_settings", method="snowflake", platforms=("win", "linux"), needs_root=True,
@@ -183,8 +183,21 @@ def read_text(path):
         return f.read()
 
 
+def line_ending(path):
+    """The line ending that a file uses, or the system's own when it has none yet."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return os.linesep
+    windows = data.count(b"\r\n")
+    return os.linesep if b"\n" not in data else "\r\n" if windows * 2 > data.count(b"\n") else "\n"
+
+
 def write_text(path, text):
-    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+    """Write a text file, keeping the line ending it already has: read_text() turns every kind into \\n."""
+    ending = line_ending(path)
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline=ending) as f:
         f.write(text)
 
 
@@ -597,8 +610,7 @@ def write_curlrc():
             before = state.get("curlrc:" + path, {})
             state["curlrc:" + path] = dict(lines=before.get("lines", []) + add.split(), created=before.get("created", created))
             save_state(state)
-            with open(path, "a") as f:
-                f.write(("\n" if existing and not existing.endswith("\n") else "") + add)
+            write_text(path, existing + ("\n" if existing and not existing.endswith("\n") else "") + add)
         return True, path
     except OSError as e:
         return False, str(e)

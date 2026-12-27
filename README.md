@@ -134,18 +134,22 @@ For `--verify` and `--uninstall` through MDM, also ship `ns_tools_manage.py`.
 * **Git** uses `GIT_SSL_CAINFO` (a file), not `GIT_SSL_CAPATH` (a directory). Git for Windows ignores it when set to the
   `schannel` backend, and reads the Windows store instead, where the Netskope client installs its certificate.
 * **Go** programs built with Go 1.26 or older read only the OS store on Windows and macOS, whatever `SSL_CERT_FILE` says.
-* **OpenAI's Python library** and **NuGet on Linux** read `SSL_CERT_FILE`. NuGet uses the OS store on Windows and macOS.
+* **OpenAI's Python library** and **NuGet on Linux** read `SSL_CERT_FILE`. Recent versions of the library (3.76 was tried)
+  also trust the OS store; older ones such as 1.109 need the variable. NuGet uses the OS store on Windows and macOS.
 * **Cargo on Windows** also gets `CARGO_HTTP_CHECK_REVOKE=false`. Its revocation check fails on inspection certificates
   that carry no revocation address, even when they are trusted.
 * **Python 3.13+**: an older tenant CA without an Authority Key Identifier fails strict verification even with the
   bundle set. Use a newer tenant CA or bypass the affected domains.
 * **JetBrains IDEs and Android Studio** normally trust the OS store. The script also adds the Netskope Root and
   Intermediate to the IDE's own list (**Settings > Tools > Server Certificates**), for each version you have started once.
+  On Windows, the command `pycharm64 installPlugins` refused the certificate even so; on Linux it accepts it.
 * **Android Studio's Gradle** runs on the Java inside the application. Changing that Java breaks the application's
   signature on macOS, and every update undoes it. The script instead makes a trust store from the bundle and names it in
   `~/.gradle/gradle.properties`, so it applies to all your Gradle builds. If you already set a trust store there, it is
   left alone.
-* **Azure Storage Explorer** gets the two certificates in its `certs` folder, as its own import menu does.
+* **Azure Storage Explorer** gets the two certificates in its `certs` folder, as its own import menu does. After a
+  certificate error it switches its proxy source to "system proxy" by itself, and there it can ignore imported
+  certificates. If you started it behind Netskope before running the script, check **Edit > Configure Proxy**.
 * **Sourcetree on macOS** does not see the shell's variables, so Git's `http.sslCAInfo` is set in `~/.gitconfig`.
 * **Snowflake ODBC 3.x** (Windows and Linux) gets `CABundleFile`, in the registry or in `simba.snowflake.ini`. Version 4
   has no such setting: on Linux it reads the OS store and `SSL_CERT_FILE`. It is untested on Windows.

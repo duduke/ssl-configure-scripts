@@ -8,6 +8,11 @@ import ns_tools_common as c
 import ns_tools_manage as m
 
 
+def open_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
 class Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -458,6 +463,26 @@ class DesktopApplications(Base):
         self.undo(m._undo_gradle())
         self.assertEqual(read(path), before)
         self.assertFalse(os.path.exists(c.gradle_store(path)))
+
+    def test_line_endings_are_kept(self):
+        self.config("Google", "AndroidStudio2026.2")
+        for ending in (b"\n", b"\r\n"):
+            files = {c.gradle_properties(): b"org.gradle.jvmargs=-Xmx2g" + ending, c.hgrc_path(): b"[ui]" + ending + b"username = me" + ending,
+                     os.path.join(c.user_profile_dir() if WINDOWS else self.home, ".curlrc"): b"--silent" + ending}
+            for path, data in files.items():
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(data)
+            with mock.patch.dict(os.environ, USERPROFILE=self.home):
+                for configure in (c.gradle_configure, c.hgrc_configure, lambda bundle: c.write_curlrc()):
+                    self.assertIn(configure(self.pki.bundle)[0], ("ok", True))
+                configured = {path: open_bytes(path) for path in files}
+                self.undo([step for undo in (m._undo_gradle, m._undo_hgrc, m._undo_curlrc) for step in undo()])
+            for path, data in files.items():
+                with self.subTest(os.path.basename(path), ending=ending):
+                    self.assertEqual(configured[path].count(b"\n"), configured[path].count(ending))
+                    self.assertEqual(b"\r\n" in configured[path], ending == b"\r\n")
+                    self.assertEqual(open_bytes(path), data)
 
     def test_own_gradle_trust_store_is_left_alone(self):
         self.config("Google", "AndroidStudio2026.2")
