@@ -84,7 +84,7 @@ class InspectedServer:
     `attempts` counts connections and `requests` lists what arrived after a completed TLS handshake, so a test can
     tell "the tool rejected the certificate" from "the tool never connected"."""
 
-    def __init__(self, pki, respond=None, address="127.0.0.1", port=0):
+    def __init__(self, pki, respond=None, address="127.0.0.1"):
         outer = self
         self.attempts, self.requests = 0, []
         self.respond = respond or (lambda handler: (404, "text/plain", b"not found\n"))
@@ -125,7 +125,7 @@ class InspectedServer:
             def handle_error(self, request, client_address):
                 pass          # a refused certificate is an expected outcome
 
-        self.server = Server((address, port), Handler)
+        self.server = Server((address, 0), Handler)
         self.port = self.server.server_address[1]
         self.url = "https://127.0.0.1:%d" % self.port
         self.localhost = "https://localhost:%d" % self.port     # for tools that do not match IP addresses

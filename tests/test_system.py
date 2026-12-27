@@ -130,12 +130,12 @@ class LinuxStore(SystemTest):
         self.assertEqual(self.traces(), 0)
         self.assertEqual(list(m._undo_linux_store()), [])
 
-    def other_machine(self, *names, **server):
+    def other_machine(self, *names, address=None):
         """A server that this machine reaches under other names than localhost."""
         pki = Pki(os.path.join(temp_dir(self), "pki"), names=names)
-        server = InspectedServer(pki, address="0.0.0.0", **server)
+        server = InspectedServer(pki, address="0.0.0.0")
         self.addCleanup(server.close)
-        address = subprocess.run(["hostname", "-I"], stdout=subprocess.PIPE, text=True).stdout.split()[0]
+        address = address or subprocess.run(["hostname", "-I"], stdout=subprocess.PIPE, text=True).stdout.split()[0]
         hosts = read("/etc/hosts")
         self.addCleanup(write, "/etc/hosts", hosts)
         write("/etc/hosts", hosts + "\n" + "".join("%s %s\n" % (address, name) for name in names))
@@ -164,7 +164,11 @@ class LinuxStore(SystemTest):
     def test_azure_storage_explorer(self):
         """NS_TEST_STORAGE_EXPLORER is the unpacked application. When it starts, it looks for news on these sites."""
         folder = os.environ.get("NS_TEST_STORAGE_EXPLORER") or self.skipTest("Storage Explorer is not installed")
-        pki, server = self.other_machine("raw.githubusercontent.com", "aka.ms", "www.microsoft.com", port=443)
+        pki, server = self.other_machine("raw.githubusercontent.com", "aka.ms", "www.microsoft.com", address="127.0.0.2")
+        # the application expects port 443, which another program may hold (it did on a GitHub runner)
+        redirect = ["OUTPUT", "-p", "tcp", "-d", "127.0.0.2", "--dport", "443", "-j", "REDIRECT", "--to-ports", str(server.port)]
+        subprocess.run(["iptables", "-t", "nat", "-I"] + redirect, check=True)
+        self.addCleanup(subprocess.run, ["iptables", "-t", "nat", "-D"] + redirect)
         env = clean_env(self.home, XDG_CONFIG_HOME=os.path.join(self.home, ".config"))
 
         def start():
