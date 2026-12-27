@@ -399,6 +399,8 @@ def _git_control(cmd, public_only, folder):
 # more_urls    : tried in turn when Netskope does not inspect `url`
 # control      : makes the command trust only public certificates; if it still connects, the site is not inspected
 # user_file    : the setting is a file in the user's profile, which SYSTEM would look for in its own
+# as_root      : on Linux, when the script runs as root for a user, this check stays with root
+# skip         : (pattern, reason) pairs; output that means the check could not be made at all
 # reached      : output that proves an answer arrived although the command failed (no account, no such project, ...)
 CHECKS = [
     dict(label="OpenSSL", entry="OpenSSL", cmd=["openssl", "s_client", "-brief", "-verify_return_error", "-connect", "{host}"]),
@@ -452,8 +454,11 @@ CHECKS = [
                   DOTNET_NOLOGO="1", MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0",
                   NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT="1"), reached=r"NU110[1-3]|\b40[134]\b"),
     # the search goes through Docker's background service, which is what pulls images
-    dict(label="Docker", entry="Docker", cmd=["docker", "search", "--limit", "1", "hello-world"], reached=r"status code:? \d+|toomanyrequests"),
-    dict(label="Mercurial", entry="Mercurial", cmd=["hg", "identify", "{url}"], url="https://www.mercurial-scm.org/repo/hello",
+    dict(label="Docker", entry="Docker", cmd=["docker", "search", "--limit", "1", "hello-world"], reached=r"status code:? \d+|toomanyrequests",
+         as_root=True, skip=[(r"permission denied", "this user may not use Docker; run --verify with sudo to check it"),
+                             (r"docker daemon running|docker daemon is not running|connect to the docker (API|daemon)|error during connect",
+                              "Docker is not running")]),
+    dict(label="Mercurial", entry="Mercurial", cmd=["hg", "identify", "{url}"], url="https://foss.heptapod.net/mercurial/mercurial-devel",
          user_file=True,
          reached=r"HTTP Error \d+|does not appear to be an hg repo"),
     dict(label="Cargo", entry="Cargo", cmd=["cargo", "search", "--limit", "1", "serde", "--index", "sparse+{url}"],
@@ -575,6 +580,9 @@ def _run_check(check, env, bundle):
             env = {name: value.replace(old, new) if name in check.get("env", {}) else value for name, value in env.items()}
         r = c.run(cmd, env=env, cwd=folder, timeout=90)
         status, detail = judge(r.returncode, r.stdout + "\n" + r.stderr, check.get("reached"))
+        for pattern, reason in check.get("skip", []) if status == "unknown" else []:
+            if re.search(pattern, r.stdout + r.stderr, re.I):
+                return check["label"], "skipped", reason
         if status == "ok" and bundle and not _site_inspected(check, cmd, env, folder, bundle):
             status = "uninspected"
     except subprocess.TimeoutExpired:
@@ -623,12 +631,14 @@ def is_inspected(bundle, url=GENERIC_URL):
         return None
 
 
-def verify(selected=None, bundle=None):
+def verify(selected=None, bundle=None, as_root=None):
     """Yield (label, status, detail) for the installed tools; `selected`: only those of these TOOLS entries; `bundle`:
-    used to tell whether Netskope inspects the sites they connect to."""
+    used to tell whether Netskope inspects the sites they connect to; `as_root`: only the checks marked so, or only the others."""
     env = new_terminal_env()
     names = [t["name"] for t in c.tools_for_this_os() if selected is None or c.named_in(t, selected)]
     for check in CHECKS:
+        if as_root is not None and as_root != bool(check.get("as_root")):
+            continue
         if any(name.startswith(check["entry"]) if check["entry"] != "Git" else name == "Git" for name in names):
             row = run_check(check, env, bundle)
             if row:
@@ -663,7 +673,12 @@ def report_verify(bundle, selected=None, user=None, quiet=False):
     elif inspected is None:
         c.log("WARNING: could not tell whether this connection is inspected.", quiet=quiet)
     rows = []
-    source = c.run_as_user(user, lambda: verify(selected, bundle)) if user else verify(selected, bundle)
+    if user and c.OS == "linux":          # Docker's service belongs to root there, and most users may not talk to it
+        source = c.run_as_user(user, lambda: verify(selected, bundle, False)) + list(verify(selected, bundle, True))
+    elif user:
+        source = c.run_as_user(user, lambda: verify(selected, bundle))
+    else:
+        source = verify(selected, bundle)
     for row in source:
         rows.append(row)
         c.log("[%s] %s - %s" % (row[1].upper(), row[0], row[2]), quiet=quiet)

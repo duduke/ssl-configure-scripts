@@ -90,7 +90,8 @@ you have set. The Docker check goes through Docker's background service, which i
   `OK`. Git is tested by itself, because Netskope can inspect other programs and leave Git out; if GitHub isn't
   inspected, the script tries GitLab. For gcloud and tools that use a registry, an `OK` shows only that they connect.
 * `SKIPPED`: the check could not run, because Python has no `requests` package, or because the script runs as SYSTEM and
-  has no user whose curl or Mercurial file it can check.
+  has no user whose curl or Mercurial file it can check. Docker is skipped when it isn't running, or when your account
+  may not use it; run `--verify` with `sudo` to check it then.
 * Exit codes: `0` all OK, `1` a tool refuses the certificate, `3` some tools could not be checked.
 * Not checked: the desktop applications (JetBrains, Android Studio, Storage Explorer, Sourcetree, Arduino, Snowflake), WinGet, Livepatch, OCI CLI, GitLab CLI, Fastlane, Amplify, Heroku, Salesforce CLI and Shopify CLI.
 

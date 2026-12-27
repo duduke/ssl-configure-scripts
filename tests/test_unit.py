@@ -642,6 +642,26 @@ class Verify(Base):
             with mock.patch.object(c, "windows_session_users", return_value=[]):
                 self.assertIsNone(c.set_windows_target())
 
+    @unittest.skipIf(WINDOWS, "uses shell stubs")
+    def test_docker_that_cannot_be_asked_is_skipped(self):
+        check = next(k for k in m.CHECKS if k["label"] == "Docker")
+        for output, status in (("permission denied while trying to connect to the docker API at unix:///var/run/docker.sock", "skipped"),
+                               ("failed to connect to the docker API at unix:///x; check if the daemon is running", "skipped"),
+                               ("tls: failed to verify certificate: x509: certificate signed by unknown authority", "fail"),
+                               ("lookup index.docker.io: no such host", "unknown")):
+            with self.subTest(output):
+                self.stub("docker", "echo '%s' >&2; exit 1" % output)
+                self.assertEqual(m.run_check(check, dict(os.environ))[1], status)
+
+    def test_root_keeps_its_own_checks(self):
+        ran = []
+        with mock.patch.object(c, "OS", "linux"), mock.patch.object(m, "new_terminal_env", return_value={}), \
+                mock.patch.object(c, "run_as_user", side_effect=lambda user, action: [("user", row[1], row[0]) for row in action()]), \
+                mock.patch.object(m, "run_check", side_effect=lambda check, env, bundle: ran.append(check["label"]) or (check["label"], "ok", "")):
+            self.quiet(m.report_verify, None, None, "someone")
+        self.assertEqual(ran[-1], "Docker")
+        self.assertEqual(len(ran), len(set(ran)) + 1, "only Yarn has two checks")
+
     def test_exit_codes(self):
         for statuses, code in ((["ok"], 0), (["ok", "fail", "unknown"], 1), (["ok", "unknown"], 3), ([], 3)):
             with mock.patch.object(m, "verify", return_value=[("x", s, "") for s in statuses]), \
